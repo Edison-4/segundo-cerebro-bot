@@ -26,7 +26,9 @@ from drive_service import (
     enviar_a_papelera_drive,
     vaciar_carpeta_drive,
     listar_subcarpetas,
+    listar_archivos_en_carpeta,
     obtener_ruta_carpeta_por_id,
+    obtener_id_categoria,
 )
 
 TOKEN = os.environ.get("BOT_TOKEN")
@@ -317,7 +319,7 @@ def obtener_pendiente_subcarpeta(user_id: int, eliminar: bool = True) -> dict:
 def texto_menu_inicio(user_id: int) -> str:
     ayuda_admin = (
         "\n• <code>/usuarios</code> — Ver o revocar accesos"
-        "\n• <code>/limpiar</code> — Vaciar carpetas de Drive o registros"
+        "\n• <code>/limpiar</code> — Eliminar archivos, subcarpetas o logs"
         if es_admin(user_id)
         else ""
     )
@@ -373,7 +375,9 @@ def teclado_subcarpetas(categoria: str) -> InlineKeyboardMarkup:
         subcarpetas = []
 
     botones_subs = [
-        InlineKeyboardButton(f"📁 {sub['name'][:24]}", callback_data=f"save_sub|{sub['id']}")
+        InlineKeyboardButton(
+            f"📁 {sub['name'][:24]}", callback_data=f"save_sub|{sub['id']}"
+        )
         for sub in subcarpetas[:8]
     ]
     if botones_subs:
@@ -465,11 +469,15 @@ def construir_vista_stats():
 def construir_vista_limpiar():
     texto = (
         "🧹 <b>Panel de Limpieza y Mantenimiento</b>\n\n"
-        "Selecciona qué deseas limpiar:\n"
-        "• Los archivos de Drive (incluyendo subcarpetas) se envían a la <b>Papelera</b> (recuperables por 30 días).\n"
-        "• El registro de errores se vacía en el servidor."
+        "• <b>Gestionar subcarpetas y archivos:</b> Explora una categoría para borrar archivos individualmente o eliminar subcarpetas completas.\n"
+        "• <b>Vaciar carpetas:</b> Envía todos los archivos de una categoría a la Papelera de Drive (recuperables por 30 días)."
     )
     markup = InlineKeyboardMarkup()
+    markup.row(
+        InlineKeyboardButton(
+            "🗂️ Gestionar subcarpetas y archivos", callback_data="sub_mgr"
+        )
+    )
     markup.row(
         InlineKeyboardButton("📂 Vaciar Estudio", callback_data="clean_ask|Estudio"),
         InlineKeyboardButton("🧾 Vaciar Finanzas", callback_data="clean_ask|Finanzas"),
@@ -489,6 +497,54 @@ def construir_vista_limpiar():
         InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"),
     )
     return texto, markup
+
+
+def construir_vista_explorador_folder(folder_id: str, es_subcarpeta: bool = True):
+    ruta = obtener_ruta_carpeta_por_id(folder_id)
+    archivos = listar_archivos_en_carpeta(folder_id, limite=10)
+
+    lineas = [f"📁 <b>Carpeta:</b> <code>{esc(ruta)}</code>\n"]
+    markup = InlineKeyboardMarkup(row_width=1)
+
+    if not archivos:
+        lineas.append("📭 <i>Esta carpeta no tiene archivos visibles.</i>")
+    else:
+        lineas.append("<i>Toca 🗑️ junto a un archivo para enviarlo individualmente a la papelera:</i>\n")
+        for i, item in enumerate(archivos, start=1):
+            nombre_raw = item.get("name", "Sin nombre")
+            peso = formatear_tamano(int(item.get("size", 0) or 0))
+            lineas.append(f"{i}. 📄 <code>{esc(nombre_raw)}</code> ({peso})")
+            nombre_btn = (
+                nombre_raw if len(nombre_raw) <= 26 else nombre_raw[:23] + "..."
+            )
+            markup.add(
+                InlineKeyboardButton(
+                    f"🗑️ {i}. {nombre_btn}", callback_data=f"sfile_ask|{item['id']}"
+                )
+            )
+
+    if es_subcarpeta:
+        markup.add(
+            InlineKeyboardButton(
+                "💥 Eliminar subcarpeta completa", callback_data=f"sub_del_ask|{folder_id}"
+            )
+        )
+
+    cat_principal = ruta.split(" / ")[0]
+    if cat_principal in ("Estudio", "Finanzas", "Ideas", "Recursos"):
+        markup.row(
+            InlineKeyboardButton(
+                f"🔙 Volver a {cat_principal}", callback_data=f"sub_cat|{cat_principal}"
+            ),
+            InlineKeyboardButton("🧹 Limpiar", callback_data="nav_limpiar"),
+        )
+    else:
+        markup.row(
+            InlineKeyboardButton("🗂️ Categorías", callback_data="sub_mgr"),
+            InlineKeyboardButton("🧹 Limpiar", callback_data="nav_limpiar"),
+        )
+
+    return "\n".join(lineas), markup
 
 
 def ejecutar_busqueda(message, termino: str):
@@ -1168,6 +1224,275 @@ def handle_callback(call):
             parse_mode="HTML",
             reply_markup=markup,
         )
+        return
+
+    # --- Gestión y eliminación de subcarpetas y archivos individuales ---
+    if call.data == "sub_mgr":
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        responder_callback(call.id)
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            InlineKeyboardButton("📂 Estudio", callback_data="sub_cat|Estudio"),
+            InlineKeyboardButton("🧾 Finanzas", callback_data="sub_cat|Finanzas"),
+            InlineKeyboardButton("💡 Ideas", callback_data="sub_cat|Ideas"),
+            InlineKeyboardButton("🔗 Recursos", callback_data="sub_cat|Recursos"),
+        )
+        markup.row(
+            InlineKeyboardButton("🔙 Volver a Limpiar", callback_data="nav_limpiar"),
+            InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"),
+        )
+        bot.edit_message_text(
+            "🗂️ <b>Gestionar subcarpetas y archivos</b>\n\n"
+            "Selecciona una categoría para ver sus subcarpetas o borrar archivos individuales:",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("sub_cat|"):
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        categoria = call.data.split("|", 1)[1]
+        responder_callback(call.id)
+
+        try:
+            subcarpetas = listar_subcarpetas(categoria)
+        except Exception:
+            subcarpetas = []
+
+        markup = InlineKeyboardMarkup(row_width=1)
+        markup.add(
+            InlineKeyboardButton(
+                f"📄 Ver archivos sueltos en {categoria}",
+                callback_data=f"cat_files|{categoria}",
+            )
+        )
+
+        if subcarpetas:
+            for sub in subcarpetas[:12]:
+                markup.add(
+                    InlineKeyboardButton(
+                        f"📁 {sub['name'][:30]}", callback_data=f"sub_view|{sub['id']}"
+                    )
+                )
+            detalle_subs = f"Selecciona una subcarpeta de <b>{esc(categoria)}</b> para explorarla o eliminarla:"
+        else:
+            detalle_subs = f"<i>No hay subcarpetas creadas dentro de <b>{esc(categoria)}</b>.</i>"
+
+        markup.row(
+            InlineKeyboardButton("🔙 Categorías", callback_data="sub_mgr"),
+            InlineKeyboardButton("🧹 Limpiar", callback_data="nav_limpiar"),
+        )
+        bot.edit_message_text(
+            f"📂 <b>Categoría: {esc(categoria)}</b>\n\n{detalle_subs}",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("cat_files|"):
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        categoria = call.data.split("|", 1)[1]
+        responder_callback(call.id)
+        cat_id = obtener_id_categoria(categoria)
+        if not cat_id:
+            markup = InlineKeyboardMarkup()
+            markup.row(InlineKeyboardButton("🔙 Volver", callback_data="sub_mgr"))
+            bot.edit_message_text(
+                f"📭 La carpeta <b>{esc(categoria)}</b> aún no existe en Drive.",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            return
+
+        texto, markup = construir_vista_explorador_folder(cat_id, es_subcarpeta=False)
+        bot.edit_message_text(
+            texto,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("sub_view|"):
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        folder_id = call.data.split("|", 1)[1]
+        responder_callback(call.id)
+        try:
+            texto, markup = construir_vista_explorador_folder(
+                folder_id, es_subcarpeta=True
+            )
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ Error al abrir subcarpeta:\n<code>{esc(e)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+            )
+        return
+
+    if call.data.startswith("sub_del_ask|"):
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        folder_id = call.data.split("|", 1)[1]
+        responder_callback(call.id)
+        try:
+            ruta = obtener_ruta_carpeta_por_id(folder_id)
+        except Exception:
+            ruta = "esta subcarpeta"
+
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton(
+                "⚠️ Sí, eliminar subcarpeta", callback_data=f"sub_del_ok|{folder_id}"
+            )
+        )
+        markup.row(
+            InlineKeyboardButton("🔙 Cancelar", callback_data=f"sub_view|{folder_id}")
+        )
+        bot.edit_message_text(
+            f"⚠️ <b>Confirmar eliminación de subcarpeta</b>\n\n"
+            f"¿Deseas enviar <code>{esc(ruta)}</code> y <b>todos los archivos que contiene</b> "
+            "a la Papelera de Google Drive?\n"
+            "<i>Podrás restaurarla desde Drive durante 30 días.</i>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("sub_del_ok|"):
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        folder_id = call.data.split("|", 1)[1]
+        responder_callback(call.id, "⏳ Eliminando subcarpeta...")
+
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton("🗂️ Gestionar subcarpetas", callback_data="sub_mgr"),
+            InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        )
+        try:
+            nombre_sub = enviar_a_papelera_drive(folder_id)
+            bot.edit_message_text(
+                f"🗑️ <b>Subcarpeta enviada a la papelera:</b> <code>{esc(nombre_sub)}</code>\n"
+                "<i>Se movió junto con todo su contenido.</i>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ No se pudo eliminar la subcarpeta:\n<code>{esc(e)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        return
+
+    if call.data.startswith("sfile_ask|"):
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        file_id = call.data.split("|", 1)[1]
+        responder_callback(call.id)
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton(
+                "⚠️ Sí, enviar archivo a papelera", callback_data=f"sfile_ok|{file_id}"
+            )
+        )
+        markup.row(
+            InlineKeyboardButton("🔙 Volver", callback_data="sub_mgr")
+        )
+        bot.edit_message_text(
+            "🗑️ <b>¿Enviar este archivo a la Papelera de Google Drive?</b>\n"
+            "<i>Podrás recuperarlo desde Drive durante 30 días.</i>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("sfile_ok|"):
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        file_id = call.data.split("|", 1)[1]
+        responder_callback(call.id, "⏳ Enviando archivo a papelera...")
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton("🗂️ Seguir gestionando", callback_data="sub_mgr"),
+            InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        )
+        try:
+            nombre_elim = enviar_a_papelera_drive(file_id)
+            bot.edit_message_text(
+                f"🗑️ <b>Archivo enviado a la papelera:</b> <code>{esc(nombre_elim)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ No se pudo eliminar el archivo:\n<code>{esc(e)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
         return
 
     if call.data.startswith("clean_ask|"):
