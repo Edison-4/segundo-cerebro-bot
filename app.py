@@ -15,6 +15,7 @@ MAX_FILE_BYTES = 20 * 1024 * 1024  # Límite de 20 MB de la API de bots de Teleg
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AUTH_FILE = os.path.join(BASE_DIR, "authorized_users.json")
 
+# threaded=False es obligatorio en PythonAnywhere para evitar conflictos en WSGI
 bot = telebot.TeleBot(TOKEN, threaded=False)
 app = Flask(__name__)
 
@@ -84,7 +85,7 @@ def handle_acceso(message):
         bot.send_message(
             message.chat.id,
             "✅ *Acceso concedido.*\n\n"
-            "Ya puedes enviarme **PDFs, documentos, imágenes, enlaces o notas** "
+            "Ya puedes enviarme **PDFs, documentos, imágenes, videos, enlaces o notas** "
             "(con `#etiquetas` opcionales) para guardarlos en Google Drive.",
             parse_mode="Markdown",
         )
@@ -111,7 +112,7 @@ def send_welcome(message):
     bot.reply_to(
         message,
         "🧠 *Segundo Cerebro conectado a Google Drive*\n\n"
-        "Reenvíame cualquier **PDF, documento, imagen, enlace o nota** "
+        "Reenvíame cualquier **PDF, documento, imagen, video, enlace o nota** "
         "(puedes añadir `#etiquetas` en el mensaje) y elige la carpeta donde guardarlo.",
         parse_mode="Markdown",
     )
@@ -133,7 +134,7 @@ def handle_document(message):
         return
 
     etiquetas = extraer_etiquetas(message.caption)
-    info_tags = f"\nEtiquetas: {' '.join(etiquetas)}" if etiquetas else ""
+    info_tags = f"\nEtiquetas: {' '.join(f'`{t}`' for t in etiquetas)}" if etiquetas else ""
 
     bot.reply_to(
         message,
@@ -154,11 +155,37 @@ def handle_photo(message):
         return
 
     etiquetas = extraer_etiquetas(message.caption)
-    info_tags = f"\nEtiquetas: {' '.join(etiquetas)}" if etiquetas else ""
+    info_tags = f"\nEtiquetas: {' '.join(f'`{t}`' for t in etiquetas)}" if etiquetas else ""
 
     bot.reply_to(
         message,
         f"🖼️ Imagen recibida{info_tags}\n¿En qué carpeta de Drive la guardamos?",
+        parse_mode="Markdown",
+        reply_markup=teclado_categorias(),
+    )
+
+
+@bot.message_handler(content_types=["video", "video_note"])
+def handle_video(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
+            parse_mode="Markdown",
+        )
+        return
+
+    media_obj = message.video or message.video_note
+    if media_obj.file_size and media_obj.file_size > MAX_FILE_BYTES:
+        bot.reply_to(message, "⚠️ El video supera el límite de 20 MB permitido por Telegram.")
+        return
+
+    etiquetas = extraer_etiquetas(message.caption)
+    info_tags = f"\nEtiquetas: {' '.join(f'`{t}`' for t in etiquetas)}" if etiquetas else ""
+
+    bot.reply_to(
+        message,
+        f"🎬 Video recibido{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
         parse_mode="Markdown",
         reply_markup=teclado_categorias(),
     )
@@ -236,6 +263,15 @@ def handle_callback(call):
             contenido = bot.download_file(file_info.file_path)
             etiquetas = extraer_etiquetas(orig.caption)
 
+        elif orig.video or orig.video_note:
+            media_obj = orig.video or orig.video_note
+            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            nombre = getattr(media_obj, "file_name", None) or f"video_{fecha_str}.mp4"
+            mime_type = getattr(media_obj, "mime_type", None) or "video/mp4"
+            file_info = bot.get_file(media_obj.file_id)
+            contenido = bot.download_file(file_info.file_path)
+            etiquetas = extraer_etiquetas(orig.caption)
+
         else:
             texto = (orig.text or "").strip()
             es_enlace = bool(re.search(r"https?://\S+", texto))
@@ -255,7 +291,7 @@ def handle_callback(call):
         archivo_drive = subir_archivo_memoria(
             contenido, nombre, mime_type, categoria, etiquetas
         )
-        tags_texto = " ".join(etiquetas) if etiquetas else "Sin etiquetas"
+        tags_texto = " ".join(f"`{t}`" for t in etiquetas) if etiquetas else "Sin etiquetas"
         enlace_drive = archivo_drive.get("webViewLink", "")
 
         bot.edit_message_text(
