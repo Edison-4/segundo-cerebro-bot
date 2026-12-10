@@ -10,6 +10,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH = os.path.join(BASE_DIR, "token.json")
 CARPETA_RAIZ = "Segundo Cerebro Bot"
 NOMBRE_BITACORA = "Bitácora Segundo Cerebro"
+HOJA_REGISTROS = "Registros"
+HOJA_RESUMEN = "Resumen"
 MAX_TELEGRAM_UPLOAD_BYTES = 48 * 1024 * 1024  # Límite seguro bajo los 50 MB de Telegram
 
 
@@ -72,8 +74,227 @@ def obtener_o_crear_carpeta(service, nombre_carpeta: str, parent_id: str = None)
     return carpeta["id"]
 
 
+def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
+    """Garantiza que existan las pestañas 'Registros' y 'Resumen' con sus fórmulas."""
+    meta = sheets_service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    hojas = meta.get("sheets", [])
+    mapa_hojas = {
+        h["properties"]["title"]: h["properties"]["sheetId"] for h in hojas
+    }
+
+    requests_batch = []
+
+    # 1. Renombrar la primera pestaña a 'Registros' si aún tiene el nombre por defecto
+    if HOJA_REGISTROS not in mapa_hojas and hojas:
+        primer_id = hojas[0]["properties"]["sheetId"]
+        requests_batch.append(
+            {
+                "updateSheetProperties": {
+                    "properties": {"sheetId": primer_id, "title": HOJA_REGISTROS},
+                    "fields": "title",
+                }
+            }
+        )
+        mapa_hojas[HOJA_REGISTROS] = primer_id
+
+    # 2. Crear la pestaña 'Resumen' si aún no existe
+    creando_resumen = HOJA_RESUMEN not in mapa_hojas
+    if creando_resumen:
+        requests_batch.append(
+            {
+                "addSheet": {
+                    "properties": {
+                        "title": HOJA_RESUMEN,
+                        "index": 1,
+                        "gridProperties": {"rowCount": 40, "columnCount": 8},
+                    }
+                }
+            }
+        )
+
+    if requests_batch:
+        resp_batch = (
+            sheets_service.spreadsheets()
+            .batchUpdate(spreadsheetId=sheet_id, body={"requests": requests_batch})
+            .execute()
+        )
+        for reply in resp_batch.get("replies", []):
+            if "addSheet" in reply:
+                mapa_hojas[HOJA_RESUMEN] = reply["addSheet"]["properties"]["sheetId"]
+
+    # 3. Verificar encabezados en 'Registros'
+    encabezados_reg = [
+        [
+            "Fecha y Hora",
+            "Usuario",
+            "ID Usuario",
+            "Carpeta / Ruta",
+            "Archivo / Tipo",
+            "Etiquetas",
+            "Enlace Drive",
+            "ID Drive",
+        ]
+    ]
+    sheets_service.spreadsheets().values().update(
+        spreadsheetId=sheet_id,
+        range=f"'{HOJA_REGISTROS}'!A1:H1",
+        valueInputOption="USER_ENTERED",
+        body={"values": encabezados_reg},
+    ).execute()
+
+    # 4. Poblar fórmulas y formato en 'Resumen' cuando se crea por primera vez
+    if creando_resumen:
+        datos_resumen = [
+            ["RESUMEN AUTOMÁTICO — SEGUNDO CEREBRO BOT", "", "", "", "", ""],
+            [
+                "Métricas calculadas dinámicamente desde la pestaña Registros",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ],
+            ["", "", "", "", "", ""],
+            ["Indicador General", "Valor", "", "", "Top 10 Carpetas / Subcarpetas", "Archivos"],
+            [
+                "Total de elementos guardados",
+                f"=COUNTA({HOJA_REGISTROS}!A2:A)",
+                "",
+                "",
+                f'=IFERROR(QUERY({HOJA_REGISTROS}!D2:D, "SELECT D, COUNT(D) WHERE D IS NOT NULL GROUP BY D ORDER BY COUNT(D) DESC LIMIT 10 LABEL D \'\', COUNT(D) \'\'", 0), "Sin datos")',
+                "",
+            ],
+            [
+                "Usuarios activos que aportaron",
+                f'=IFERROR(COUNTA(UNIQUE(FILTER({HOJA_REGISTROS}!B2:B, {HOJA_REGISTROS}!B2:B<>""))), 0)',
+                "",
+                "",
+                "",
+                "",
+            ],
+            [
+                "Último registro guardado",
+                f'=IFERROR(INDEX({HOJA_REGISTROS}!A2:A, COUNTA({HOJA_REGISTROS}!A2:A)), "Sin registros")',
+                "",
+                "",
+                "",
+                "",
+            ],
+            ["", "", "", "", "", ""],
+            ["Categoría Principal", "Cantidad", "Participación", "", "", ""],
+            ["Estudio", f'=COUNTIF({HOJA_REGISTROS}!D2:D, "Estudio*")', "=IFERROR(B10/$B$5, 0)", "", "", ""],
+            ["Finanzas", f'=COUNTIF({HOJA_REGISTROS}!D2:D, "Finanzas*")', "=IFERROR(B11/$B$5, 0)", "", "", ""],
+            ["Ideas", f'=COUNTIF({HOJA_REGISTROS}!D2:D, "Ideas*")', "=IFERROR(B12/$B$5, 0)", "", "", ""],
+            ["Recursos", f'=COUNTIF({HOJA_REGISTROS}!D2:D, "Recursos*")', "=IFERROR(B13/$B$5, 0)", "", "", ""],
+            ["", "", "", "", "", ""],
+            ["Aportes por Usuario", "Total", "", "", "", ""],
+            [
+                f'=IFERROR(QUERY({HOJA_REGISTROS}!B2:B, "SELECT B, COUNT(B) WHERE B IS NOT NULL GROUP BY B ORDER BY COUNT(B) DESC LABEL B \'\', COUNT(B) \'\'", 0), "Sin datos")',
+                "",
+                "",
+                "",
+                "",
+                "",
+            ],
+        ]
+
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=sheet_id,
+            range=f"'{HOJA_RESUMEN}'!A1:F16",
+            valueInputOption="USER_ENTERED",
+            body={"values": datos_resumen},
+        ).execute()
+
+        resumen_id = mapa_hojas.get(HOJA_RESUMEN)
+        if resumen_id is not None:
+            color_azul = {"red": 0.16, "green": 0.33, "blue": 0.58}
+            color_blanco = {"red": 1.0, "green": 1.0, "blue": 1.0}
+            formato_requests = [
+                # Título principal en negrita
+                {
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": resumen_id,
+                            "startRowIndex": 0,
+                            "endRowIndex": 1,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": 6,
+                        },
+                        "cell": {
+                            "userEnteredFormat": {
+                                "textFormat": {"bold": True, "fontSize": 13}
+                            }
+                        },
+                        "fields": "userEnteredFormat.textFormat",
+                    }
+                },
+                # Encabezados con fondo azul y texto blanco
+                *[
+                    {
+                        "repeatCell": {
+                            "range": {
+                                "sheetId": resumen_id,
+                                "startRowIndex": fila_idx,
+                                "endRowIndex": fila_idx + 1,
+                                "startColumnIndex": col_ini,
+                                "endColumnIndex": col_fin,
+                            },
+                            "cell": {
+                                "userEnteredFormat": {
+                                    "backgroundColor": color_azul,
+                                    "textFormat": {
+                                        "bold": True,
+                                        "foregroundColor": color_blanco,
+                                    },
+                                }
+                            },
+                            "fields": "userEnteredFormat(backgroundColor,textFormat)",
+                        }
+                    }
+                    for fila_idx, col_ini, col_fin in [
+                        (3, 0, 2),
+                        (3, 4, 6),
+                        (8, 0, 3),
+                        (14, 0, 2),
+                    ]
+                ],
+                # Formato porcentaje en C10:C13
+                {
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": resumen_id,
+                            "startRowIndex": 9,
+                            "endRowIndex": 13,
+                            "startColumnIndex": 2,
+                            "endColumnIndex": 3,
+                        },
+                        "cell": {
+                            "userEnteredFormat": {
+                                "numberFormat": {"type": "PERCENT", "pattern": "0.0%"}
+                            }
+                        },
+                        "fields": "userEnteredFormat.numberFormat",
+                    }
+                },
+                # Ajuste automático de ancho de columnas
+                {
+                    "autoResizeDimensions": {
+                        "dimensions": {
+                            "sheetId": resumen_id,
+                            "dimension": "COLUMNS",
+                            "startIndex": 0,
+                            "endIndex": 6,
+                        }
+                    }
+                },
+            ]
+            sheets_service.spreadsheets().batchUpdate(
+                spreadsheetId=sheet_id, body={"requests": formato_requests}
+            ).execute()
+
+
 def obtener_o_crear_bitacora() -> dict:
-    """Busca o crea la hoja de cálculo Bitácora Segundo Cerebro en la carpeta raíz."""
+    """Busca o crea la hoja Bitácora Segundo Cerebro y asegura sus pestañas."""
     drive_service = obtener_servicio_drive()
     carpeta_raiz_id = obtener_o_crear_carpeta(drive_service, CARPETA_RAIZ)
 
@@ -94,48 +315,29 @@ def obtener_o_crear_bitacora() -> dict:
         url = hoja.get(
             "webViewLink", f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
         )
-        return {"id": sheet_id, "url": url}
-
-    metadata = {
-        "name": NOMBRE_BITACORA,
-        "mimeType": "application/vnd.google-apps.spreadsheet",
-        "parents": [carpeta_raiz_id],
-    }
-    creada = (
-        drive_service.files()
-        .create(body=metadata, fields="id, webViewLink")
-        .execute()
-    )
-    sheet_id = creada["id"]
-    url = creada.get(
-        "webViewLink", f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
-    )
+    else:
+        metadata = {
+            "name": NOMBRE_BITACORA,
+            "mimeType": "application/vnd.google-apps.spreadsheet",
+            "parents": [carpeta_raiz_id],
+        }
+        creada = (
+            drive_service.files()
+            .create(body=metadata, fields="id, webViewLink")
+            .execute()
+        )
+        sheet_id = creada["id"]
+        url = creada.get(
+            "webViewLink", f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
+        )
 
     sheets_service = obtener_servicio_sheets()
-    encabezados = [
-        [
-            "Fecha y Hora",
-            "Usuario",
-            "ID Usuario",
-            "Carpeta / Ruta",
-            "Archivo / Tipo",
-            "Etiquetas",
-            "Enlace Drive",
-            "ID Drive",
-        ]
-    ]
-    sheets_service.spreadsheets().values().update(
-        spreadsheetId=sheet_id,
-        range="A1:H1",
-        valueInputOption="USER_ENTERED",
-        body={"values": encabezados},
-    ).execute()
-
+    asegurar_estructura_bitacora(sheets_service, sheet_id)
     return {"id": sheet_id, "url": url}
 
 
 def registrar_en_bitacora(registros: list) -> str:
-    """Añade una o varias filas al final de la primera pestaña de la bitácora."""
+    """Añade una o varias filas al final de la pestaña Registros."""
     if not registros:
         return ""
 
@@ -158,7 +360,7 @@ def registrar_en_bitacora(registros: list) -> str:
 
     sheets_service.spreadsheets().values().append(
         spreadsheetId=info_sheet["id"],
-        range="A:H",
+        range=f"'{HOJA_REGISTROS}'!A:H",
         valueInputOption="USER_ENTERED",
         insertDataOption="INSERT_ROWS",
         body={"values": filas},
