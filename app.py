@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import html
+import io
 import json
 import os
 import re
@@ -9,7 +10,12 @@ from datetime import datetime
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, Update
 from flask import Flask, request, abort
-from drive_service import subir_archivo_memoria, buscar_en_drive
+from drive_service import (
+    subir_archivo_memoria,
+    buscar_en_drive,
+    descargar_archivo_memoria,
+    obtener_estadisticas_drive,
+)
 
 TOKEN = os.environ.get("BOT_TOKEN")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "ruta_secreta_cerebro_2026")
@@ -29,6 +35,14 @@ app = Flask(__name__)
 
 def esc(texto) -> str:
     return html.escape(str(texto or ""))
+
+
+def formatear_tamano(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
 def es_admin(user_id: int) -> bool:
@@ -87,7 +101,8 @@ def texto_menu_inicio(user_id: int) -> str:
         "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), enlace o nota</b> "
         "(puedes añadir <code>#etiquetas</code>) y elige en qué carpeta guardarlo.\n\n"
         "<b>Comandos disponibles:</b>\n"
-        "• <code>/buscar palabra o #etiqueta</code> — Buscar en Drive"
+        "• <code>/buscar palabra o #etiqueta</code> — Buscar y descargar desde Drive\n"
+        "• <code>/stats</code> — Ver resumen de archivos en Drive"
         f"{ayuda_admin}"
     )
 
@@ -145,6 +160,45 @@ def construir_vista_usuarios():
     )
 
     return texto, markup
+
+
+def construir_vista_stats():
+    stats = obtener_estadisticas_drive()
+    iconos_cat = {
+        "Estudio": "📂",
+        "Finanzas": "🧾",
+        "Ideas": "💡",
+        "Recursos": "🔗",
+    }
+
+    lineas = [
+        "📊 <b>Estadísticas de Segundo Cerebro Bot</b>\n",
+        f"📦 <b>Total de archivos:</b> {stats['total_archivos']}",
+        f"💾 <b>Espacio ocupado en Drive:</b> {formatear_tamano(stats['total_bytes'])}\n",
+        "<b>Desglose por carpeta:</b>",
+    ]
+
+    for cat, datos in stats["por_categoria"].items():
+        icono = iconos_cat.get(cat, "📁")
+        cant = datos["cantidad"]
+        peso = formatear_tamano(datos["bytes"])
+        lineas.append(f"{icono} <b>{esc(cat)}:</b> {cant} archivo(s) ({peso})")
+
+    if stats["por_usuario"]:
+        lineas.append("\n<b>Aportes por usuario:</b>")
+        autores_ordenados = sorted(
+            stats["por_usuario"].items(), key=lambda x: x[1], reverse=True
+        )
+        for autor, cant in autores_ordenados:
+            lineas.append(f"• {esc(autor)}: {cant} archivo(s)")
+
+    markup = InlineKeyboardMarkup()
+    markup.row(
+        InlineKeyboardButton("🔄 Actualizar", callback_data="stats_actualizar"),
+        InlineKeyboardButton("✖️ Cerrar", callback_data="stats_cerrar"),
+    )
+
+    return "\n".join(lineas), markup
 
 
 @bot.message_handler(commands=["mi_id"])
@@ -210,6 +264,38 @@ def handle_usuarios(message):
     bot.reply_to(message, texto, parse_mode="HTML", reply_markup=markup)
 
 
+@bot.message_handler(commands=["stats"])
+def handle_stats(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    espera = bot.reply_to(
+        message,
+        "⏳ Calculando estadísticas en Google Drive...",
+    )
+    try:
+        texto, markup = construir_vista_stats()
+        bot.edit_message_text(
+            texto,
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+    except Exception as e:
+        bot.edit_message_text(
+            f"❌ Error al obtener estadísticas:\n<code>{esc(e)}</code>",
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
+        )
+
+
 @bot.message_handler(commands=["buscar"])
 def handle_buscar(message):
     if not esta_autorizado(message.from_user.id):
@@ -240,7 +326,7 @@ def handle_buscar(message):
     )
 
     try:
-        resultados = buscar_en_drive(termino, limite=10)
+        resultados = buscar_en_drive(termino, limite=8)
         if not resultados:
             bot.edit_message_text(
                 f"📭 No encontré archivos que coincidan con <code>{esc(termino)}</code>.",
@@ -250,20 +336,40 @@ def handle_buscar(message):
             )
             return
 
-        lineas = [f"🔎 <b>Resultados para</b> <code>{esc(termino)}</code>:\n"]
+        lineas = [
+            f"🔎 <b>Resultados para</b> <code>{esc(termino)}</code>:\n"
+            "<i>Toca el nombre para abrir en Drive o el botón inferior para recibirlo aquí:</i>\n"
+        ]
+        markup = InlineKeyboardMarkup(row_width=1)
+
         for i, item in enumerate(resultados, start=1):
-            nombre = esc(item.get("name", "Sin nombre"))
+            nombre_raw = item.get("name", "Sin nombre")
+            nombre = esc(nombre_raw)
             categoria = esc(item.get("categoria", "General"))
             enlace = item.get("webViewLink", "")
+            file_id = item.get("id", "")
+
             lineas.append(
                 f'{i}. 📁 <b>[{categoria}]</b> <a href="{enlace}">{nombre}</a>'
             )
+
+            nombre_boton = (
+                nombre_raw if len(nombre_raw) <= 28 else nombre_raw[:25] + "..."
+            )
+            if file_id:
+                markup.add(
+                    InlineKeyboardButton(
+                        f"📥 {i}. {nombre_boton}",
+                        callback_data=f"dl|{file_id}",
+                    )
+                )
 
         bot.edit_message_text(
             "\n".join(lineas),
             chat_id=message.chat.id,
             message_id=espera.message_id,
             parse_mode="HTML",
+            reply_markup=markup,
             disable_web_page_preview=True,
         )
 
@@ -508,6 +614,52 @@ def handle_callback(call):
         bot.answer_callback_query(call.id, "⛔ Acceso no autorizado.", show_alert=True)
         return
 
+    if call.data == "stats_actualizar":
+        bot.answer_callback_query(call.id, "🔄 Actualizando estadísticas...")
+        try:
+            texto, markup = construir_vista_stats()
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception:
+            pass
+        return
+
+    if call.data == "stats_cerrar":
+        bot.answer_callback_query(call.id, "Estadísticas cerradas.")
+        bot.edit_message_text(
+            "📊 Panel de estadísticas cerrado.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+        return
+
+    if call.data.startswith("dl|"):
+        file_id = call.data.split("|", 1)[1]
+        bot.answer_callback_query(call.id, "⏳ Descargando desde Drive...")
+        try:
+            bot.send_chat_action(call.message.chat.id, "upload_document")
+            contenido, nombre, _ = descargar_archivo_memoria(file_id)
+            archivo_io = io.BytesIO(contenido)
+            archivo_io.name = nombre
+            bot.send_document(
+                call.message.chat.id,
+                archivo_io,
+                caption=f"📥 <code>{esc(nombre)}</code>",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            bot.send_message(
+                call.message.chat.id,
+                f"⚠️ No se pudo enviar el archivo:\n<code>{esc(e)}</code>",
+                parse_mode="HTML",
+            )
+        return
+
     bot.answer_callback_query(call.id)
 
     if call.data == "cancelar":
@@ -590,8 +742,19 @@ def handle_callback(call):
             )
             contenido = cuerpo.encode("utf-8")
 
+        autor_nombre = (
+            call.from_user.first_name
+            or call.from_user.username
+            or "Usuario"
+        )
         archivo_drive = subir_archivo_memoria(
-            contenido, nombre, mime_type, categoria, etiquetas
+            contenido,
+            nombre,
+            mime_type,
+            categoria,
+            etiquetas,
+            user_id=call.from_user.id,
+            user_name=autor_nombre,
         )
         tags_texto = (
             " ".join(f"<code>{esc(t)}</code>" for t in etiquetas)
