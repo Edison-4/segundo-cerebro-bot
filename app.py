@@ -108,7 +108,11 @@ def formatear_tags(etiquetas: list, prefijo_salto: bool = True) -> str:
 
 
 def texto_menu_inicio(user_id: int) -> str:
-    ayuda_admin = "\n• <code>/usuarios</code> — Ver o revocar accesos" if es_admin(user_id) else ""
+    ayuda_admin = (
+        "\n• <code>/usuarios</code> — Ver o revocar accesos"
+        if es_admin(user_id)
+        else ""
+    )
     return (
         "🧠 <b>Segundo Cerebro conectado a Google Drive</b>\n\n"
         "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), enlace o nota</b> "
@@ -153,7 +157,10 @@ def construir_vista_usuarios():
     markup = InlineKeyboardMarkup(row_width=1)
 
     if not autorizados:
-        texto = "👥 <b>Usuarios autorizados</b>\n\nNingún usuario invitado ha ingresado con clave todavía."
+        texto = (
+            "👥 <b>Usuarios autorizados</b>\n\n"
+            "Ningún usuario invitado ha ingresado con clave todavía."
+        )
     else:
         lineas = ["👥 <b>Usuarios con acceso activo:</b>\n"]
         for uid, datos in autorizados.items():
@@ -198,11 +205,15 @@ def construir_vista_stats():
 
     for cat, datos in stats["por_categoria"].items():
         icono = iconos_cat.get(cat, "📁")
-        lineas.append(f"{icono} <b>{esc(cat)}:</b> {datos['cantidad']} archivo(s) ({formatear_tamano(datos['bytes'])})")
+        lineas.append(
+            f"{icono} <b>{esc(cat)}:</b> {datos['cantidad']} archivo(s) ({formatear_tamano(datos['bytes'])})"
+        )
 
     if stats["por_usuario"]:
         lineas.append("\n<b>Aportes por usuario:</b>")
-        for autor, cant in sorted(stats["por_usuario"].items(), key=lambda x: x[1], reverse=True):
+        for autor, cant in sorted(
+            stats["por_usuario"].items(), key=lambda x: x[1], reverse=True
+        ):
             lineas.append(f"• {esc(autor)}: {cant} archivo(s)")
 
     markup = InlineKeyboardMarkup()
@@ -252,11 +263,19 @@ def ejecutar_busqueda(message, termino: str):
             enlace = item.get("webViewLink", "")
             file_id = item.get("id", "")
 
-            lineas.append(f'{i}. 📁 <b>[{categoria}]</b> <a href="{enlace}">{esc(nombre_raw)}</a>')
+            lineas.append(
+                f'{i}. 📁 <b>[{categoria}]</b> <a href="{enlace}">{esc(nombre_raw)}</a>'
+            )
 
-            nombre_boton = nombre_raw if len(nombre_raw) <= 28 else nombre_raw[:25] + "..."
+            nombre_boton = (
+                nombre_raw if len(nombre_raw) <= 28 else nombre_raw[:25] + "..."
+            )
             if file_id:
-                markup.add(InlineKeyboardButton(f"📥 {i}. {nombre_boton}", callback_data=f"dl|{file_id}"))
+                markup.add(
+                    InlineKeyboardButton(
+                        f"📥 {i}. {nombre_boton}", callback_data=f"dl|{file_id}"
+                    )
+                )
 
         markup.row(
             InlineKeyboardButton("🔎 Nueva búsqueda", callback_data="nav_buscar"),
@@ -348,7 +367,11 @@ def handle_usuarios(message):
 @bot.message_handler(commands=["stats"])
 def handle_stats(message):
     if not esta_autorizado(message.from_user.id):
-        bot.reply_to(message, "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
         return
 
     espera = bot.reply_to(message, "⏳ Calculando estadísticas en Google Drive...")
@@ -373,12 +396,21 @@ def handle_stats(message):
 @bot.message_handler(commands=["buscar"])
 def handle_buscar(message):
     if not esta_autorizado(message.from_user.id):
-        bot.reply_to(message, "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
         return
 
     partes = (message.text or "").strip().split(maxsplit=1)
     if len(partes) < 2 or not partes[1].strip():
-        bot.reply_to(message, PROMPT_BUSQUEDA, parse_mode="HTML", reply_markup=ForceReply(selective=True))
+        bot.reply_to(
+            message,
+            PROMPT_BUSQUEDA,
+            parse_mode="HTML",
+            reply_markup=ForceReply(selective=True),
+        )
         return
 
     ejecutar_busqueda(message, partes[1].strip())
@@ -407,12 +439,18 @@ def send_welcome(message):
 @bot.message_handler(content_types=["document"])
 def handle_document(message):
     if not esta_autorizado(message.from_user.id):
-        bot.reply_to(message, "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
         return
 
     doc = message.document
     if doc.file_size and doc.file_size > MAX_FILE_BYTES:
-        bot.reply_to(message, "⚠️ El archivo supera el límite de 20 MB permitido por Telegram.")
+        bot.reply_to(
+            message, "⚠️ El archivo supera el límite de 20 MB permitido por Telegram."
+        )
         return
 
     info_tags = formatear_tags(extraer_etiquetas(message.caption))
@@ -427,7 +465,11 @@ def handle_document(message):
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
     if not esta_autorizado(message.from_user.id):
-        bot.reply_to(message, "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
         return
 
     info_tags = formatear_tags(extraer_etiquetas(message.caption))
@@ -442,12 +484,18 @@ def handle_photo(message):
 @bot.message_handler(content_types=["video", "video_note"])
 def handle_video(message):
     if not esta_autorizado(message.from_user.id):
-        bot.reply_to(message, "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
         return
 
     media_obj = message.video or message.video_note
     if media_obj.file_size and media_obj.file_size > MAX_FILE_BYTES:
-        bot.reply_to(message, "⚠️ El video supera el límite de 20 MB permitido por Telegram.")
+        bot.reply_to(
+            message, "⚠️ El video supera el límite de 20 MB permitido por Telegram."
+        )
         return
 
     info_tags = formatear_tags(extraer_etiquetas(message.caption))
@@ -462,12 +510,18 @@ def handle_video(message):
 @bot.message_handler(content_types=["audio", "voice"])
 def handle_audio(message):
     if not esta_autorizado(message.from_user.id):
-        bot.reply_to(message, "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
         return
 
     media_obj = message.audio or message.voice
     if media_obj.file_size and media_obj.file_size > MAX_FILE_BYTES:
-        bot.reply_to(message, "⚠️ El audio supera el límite de 20 MB permitido por Telegram.")
+        bot.reply_to(
+            message, "⚠️ El audio supera el límite de 20 MB permitido por Telegram."
+        )
         return
 
     info_tags = formatear_tags(extraer_etiquetas(message.caption))
@@ -483,14 +537,24 @@ def handle_audio(message):
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
     if not esta_autorizado(message.from_user.id):
-        bot.reply_to(message, "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
         return
 
     texto = (message.text or "").strip()
 
-    if message.reply_to_message and "deseas buscar en Google Drive" in (message.reply_to_message.text or ""):
+    if message.reply_to_message and "deseas buscar en Google Drive" in (
+        message.reply_to_message.text or ""
+    ):
         if texto.lower() == "cancelar":
-            bot.reply_to(message, "❌ Búsqueda cancelada.", reply_markup=teclado_menu_inicio(message.from_user.id))
+            bot.reply_to(
+                message,
+                "❌ Búsqueda cancelada.",
+                reply_markup=teclado_menu_inicio(message.from_user.id),
+            )
             return
         ejecutar_busqueda(message, texto)
         return
@@ -510,7 +574,9 @@ def handle_text(message):
 def handle_callback(call):
     if call.data.startswith("revocar|"):
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(call.id, "⛔ Solo el administrador puede revocar.", show_alert=True)
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador puede revocar.", show_alert=True
+            )
             return
 
         uid_a_revocar = call.data.split("|", 1)[1]
@@ -519,36 +585,60 @@ def handle_callback(call):
 
         texto, markup = construir_vista_usuarios()
         try:
-            bot.edit_message_text(texto, chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML", reply_markup=markup)
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
         except Exception:
             pass
         return
 
     if call.data == "usr_actualizar":
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(call.id, "⛔ Solo el administrador.", show_alert=True)
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
             return
 
         bot.answer_callback_query(call.id, "🔄 Lista actualizada.")
         texto, markup = construir_vista_usuarios()
         try:
-            bot.edit_message_text(texto, chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML", reply_markup=markup)
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
         except Exception:
             pass
         return
 
     if call.data == "nav_usuarios":
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(call.id, "⛔ Solo el administrador.", show_alert=True)
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
             return
 
         bot.answer_callback_query(call.id)
         texto, markup = construir_vista_usuarios()
-        bot.edit_message_text(texto, chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML", reply_markup=markup)
+        bot.edit_message_text(
+            texto,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
         return
 
     if not esta_autorizado(call.from_user.id):
-        bot.answer_callback_query(call.id, "⛔ Acceso no autorizado.", show_alert=True)
+        bot.answer_callback_query(
+            call.id, "⛔ Acceso no autorizado.", show_alert=True
+        )
         return
 
     if call.data == "nav_inicio":
@@ -564,19 +654,34 @@ def handle_callback(call):
 
     if call.data in ("nav_cerrar", "usr_cerrar", "stats_cerrar"):
         bot.answer_callback_query(call.id, "Panel cerrado.")
-        bot.edit_message_text("✅ Panel cerrado.", chat_id=call.message.chat.id, message_id=call.message.message_id)
+        bot.edit_message_text(
+            "✅ Panel cerrado.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
         return
 
     if call.data == "nav_buscar":
         bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, PROMPT_BUSQUEDA, parse_mode="HTML", reply_markup=ForceReply(selective=True))
+        bot.send_message(
+            call.message.chat.id,
+            PROMPT_BUSQUEDA,
+            parse_mode="HTML",
+            reply_markup=ForceReply(selective=True),
+        )
         return
 
     if call.data in ("nav_stats", "stats_actualizar"):
         bot.answer_callback_query(call.id, "🔄 Cargando estadísticas...")
         try:
             texto, markup = construir_vista_stats()
-            bot.edit_message_text(texto, chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML", reply_markup=markup)
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
         except Exception:
             pass
         return
@@ -589,20 +694,37 @@ def handle_callback(call):
             contenido, nombre, _ = descargar_archivo_memoria(file_id)
             archivo_io = io.BytesIO(contenido)
             archivo_io.name = nombre
-            bot.send_document(call.message.chat.id, archivo_io, caption=f"📥 <code>{esc(nombre)}</code>", parse_mode="HTML")
+            bot.send_document(
+                call.message.chat.id,
+                archivo_io,
+                caption=f"📥 <code>{esc(nombre)}</code>",
+                parse_mode="HTML",
+            )
         except Exception as e:
-            bot.send_message(call.message.chat.id, f"⚠️ No se pudo enviar el archivo:\n<code>{esc(e)}</code>", parse_mode="HTML")
+            bot.send_message(
+                call.message.chat.id,
+                f"⚠️ No se pudo enviar el archivo:\n<code>{esc(e)}</code>",
+                parse_mode="HTML",
+            )
         return
 
     bot.answer_callback_query(call.id)
 
     if call.data == "cancelar":
-        bot.edit_message_text("❌ Elemento descartado.", chat_id=call.message.chat.id, message_id=call.message.message_id)
+        bot.edit_message_text(
+            "❌ Elemento descartado.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
         return
 
     orig = call.message.reply_to_message
     if not orig:
-        bot.edit_message_text("⚠️ No se encontró el mensaje original. Reenvíalo nuevamente.", chat_id=call.message.chat.id, message_id=call.message.message_id)
+        bot.edit_message_text(
+            "⚠️ No se encontró el mensaje original. Reenvíalo nuevamente.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
         return
 
     categoria = call.data.split("|", 1)[1]
@@ -668,7 +790,9 @@ def handle_callback(call):
             )
             contenido = cuerpo.encode("utf-8")
 
-        autor_nombre = call.from_user.first_name or call.from_user.username or "Usuario"
+        autor_nombre = (
+            call.from_user.first_name or call.from_user.username or "Usuario"
+        )
         archivo_drive = subir_archivo_memoria(
             contenido,
             nombre,
@@ -729,7 +853,9 @@ def github_webhook():
     payload = request.get_data()
     firma_esperada = (
         "sha256="
-        + hmac.new(GITHUB_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+        + hmac.new(
+            GITHUB_SECRET.encode("utf-8"), payload, hashlib.sha256
+        ).hexdigest()
     )
 
     if not hmac.compare_digest(firma_header, firma_esperada):
