@@ -1,23 +1,38 @@
+import hashlib
+import hmac
+import html
 import json
 import os
 import re
+import subprocess
 from datetime import datetime
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, Update
 from flask import Flask, request, abort
-from drive_service import subir_archivo_memoria
+from drive_service import subir_archivo_memoria, buscar_en_drive
 
 TOKEN = os.environ.get("BOT_TOKEN")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "ruta_secreta_cerebro_2026")
 ACCESS_KEY = os.environ.get("ACCESS_KEY", "cerebro2026")
+ADMIN_ID = os.environ.get("ADMIN_ID", "").strip()
+GITHUB_SECRET = os.environ.get("GITHUB_SECRET", "").strip()
 MAX_FILE_BYTES = 20 * 1024 * 1024  # Límite de 20 MB de la API de bots de Telegram
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AUTH_FILE = os.path.join(BASE_DIR, "authorized_users.json")
+WSGI_PATH = "/var/www/gregory4_pythonanywhere_com_wsgi.py"
 
 # threaded=False es obligatorio en PythonAnywhere para evitar conflictos en WSGI
 bot = telebot.TeleBot(TOKEN, threaded=False)
 app = Flask(__name__)
+
+
+def esc(texto) -> str:
+    return html.escape(str(texto or ""))
+
+
+def es_admin(user_id: int) -> bool:
+    return bool(ADMIN_ID) and str(user_id) == ADMIN_ID
 
 
 def cargar_autorizados() -> dict:
@@ -41,8 +56,18 @@ def guardar_autorizado(user) -> None:
         json.dump(autorizados, f, indent=2, ensure_ascii=False)
 
 
+def eliminar_autorizado(user_id_str: str) -> bool:
+    autorizados = cargar_autorizados()
+    if user_id_str in autorizados:
+        del autorizados[user_id_str]
+        with open(AUTH_FILE, "w", encoding="utf-8") as f:
+            json.dump(autorizados, f, indent=2, ensure_ascii=False)
+        return True
+    return False
+
+
 def esta_autorizado(user_id: int) -> bool:
-    return str(user_id) in cargar_autorizados()
+    return es_admin(user_id) or (str(user_id) in cargar_autorizados())
 
 
 def extraer_etiquetas(texto: str) -> list:
@@ -63,14 +88,57 @@ def teclado_categorias() -> InlineKeyboardMarkup:
     return markup
 
 
+def construir_vista_usuarios():
+    autorizados = cargar_autorizados()
+    if not autorizados:
+        return (
+            "👥 <b>Usuarios autorizados</b>\n\n"
+            "Ningún usuario invitado ha ingresado con clave todavía.",
+            None,
+        )
+
+    lineas = ["👥 <b>Usuarios con acceso activo:</b>\n"]
+    markup = InlineKeyboardMarkup(row_width=1)
+
+    for uid, datos in autorizados.items():
+        nombre = esc(datos.get("nombre", "Usuario"))
+        username = datos.get("username", "")
+        user_tag = f" (@{esc(username)})" if username else ""
+        fecha = esc(datos.get("fecha", ""))
+        etiqueta_admin = " <i>[Admin]</i>" if uid == ADMIN_ID else ""
+
+        lineas.append(
+            f"• <b>{nombre}</b>{user_tag}{etiqueta_admin}\n"
+            f"  ID: <code>{esc(uid)}</code> | Desde: {fecha}"
+        )
+        if uid != ADMIN_ID:
+            markup.add(
+                InlineKeyboardButton(
+                    f"🚫 Revocar acceso a {datos.get('nombre', uid)}",
+                    callback_data=f"revocar|{uid}",
+                )
+            )
+
+    return "\n".join(lineas), markup
+
+
+@bot.message_handler(commands=["mi_id"])
+def handle_mi_id(message):
+    bot.reply_to(
+        message,
+        f"🆔 Tu ID numérico de Telegram es: <code>{message.from_user.id}</code>",
+        parse_mode="HTML",
+    )
+
+
 @bot.message_handler(commands=["acceso"])
 def handle_acceso(message):
     partes = (message.text or "").strip().split(maxsplit=1)
     if len(partes) < 2:
         bot.reply_to(
             message,
-            "🔑 Escribe el comando seguido de la clave.\nEjemplo: `/acceso tu_clave`",
-            parse_mode="Markdown",
+            "🔑 Escribe el comando seguido de la clave.\nEjemplo: <code>/acceso tu_clave</code>",
+            parse_mode="HTML",
         )
         return
 
@@ -84,16 +152,102 @@ def handle_acceso(message):
         guardar_autorizado(message.from_user)
         bot.send_message(
             message.chat.id,
-            "✅ *Acceso concedido.*\n\n"
-            "Ya puedes enviarme **PDFs, documentos, imágenes, videos, enlaces o notas** "
-            "(con `#etiquetas` opcionales) para guardarlos en Google Drive.",
-            parse_mode="Markdown",
+            "✅ <b>Acceso concedido.</b>\n\n"
+            "Ya puedes enviarme <b>PDFs, documentos, imágenes, videos, audios (.mp3), "
+            "enlaces o notas</b> (con <code>#etiquetas</code> opcionales) para guardarlos en Drive.",
+            parse_mode="HTML",
         )
     else:
         bot.send_message(
             message.chat.id,
-            "⛔ Clave incorrecta. Inténtalo nuevamente con `/acceso tu_clave`.",
-            parse_mode="Markdown",
+            "⛔ Clave incorrecta. Inténtalo nuevamente con <code>/acceso tu_clave</code>.",
+            parse_mode="HTML",
+        )
+
+
+@bot.message_handler(commands=["usuarios"])
+def handle_usuarios(message):
+    if not ADMIN_ID:
+        bot.reply_to(
+            message,
+            "⚠️ Aún no has configurado <code>ADMIN_ID</code> en el archivo WSGI.\n"
+            f"Tu ID es <code>{message.from_user.id}</code>; agrégalo como "
+            f"<code>os.environ['ADMIN_ID'] = '{message.from_user.id}'</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    if not es_admin(message.from_user.id):
+        bot.reply_to(message, "⛔ Este comando es exclusivo del administrador.")
+        return
+
+    texto, markup = construir_vista_usuarios()
+    bot.reply_to(message, texto, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.message_handler(commands=["buscar"])
+def handle_buscar(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    partes = (message.text or "").strip().split(maxsplit=1)
+    if len(partes) < 2 or not partes[1].strip():
+        bot.reply_to(
+            message,
+            "🔎 Escribe una palabra clave o etiqueta después del comando.\n"
+            "Ejemplos:\n"
+            "• <code>/buscar factura</code>\n"
+            "• <code>/buscar #estudio</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    termino = partes[1].strip()
+    espera = bot.reply_to(
+        message,
+        f"⏳ Buscando <code>{esc(termino)}</code> en Google Drive...",
+        parse_mode="HTML",
+    )
+
+    try:
+        resultados = buscar_en_drive(termino, limite=10)
+        if not resultados:
+            bot.edit_message_text(
+                f"📭 No encontré archivos que coincidan con <code>{esc(termino)}</code>.",
+                chat_id=message.chat.id,
+                message_id=espera.message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        lineas = [f"🔎 <b>Resultados para</b> <code>{esc(termino)}</code>:\n"]
+        for i, item in enumerate(resultados, start=1):
+            nombre = esc(item.get("name", "Sin nombre"))
+            categoria = esc(item.get("categoria", "General"))
+            enlace = item.get("webViewLink", "")
+            lineas.append(
+                f'{i}. 📁 <b>[{categoria}]</b> <a href="{enlace}">{nombre}</a>'
+            )
+
+        bot.edit_message_text(
+            "\n".join(lineas),
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+    except Exception as e:
+        bot.edit_message_text(
+            f"❌ Error al buscar en Google Drive:\n<code>{esc(e)}</code>",
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
         )
 
 
@@ -102,19 +256,27 @@ def send_welcome(message):
     if not esta_autorizado(message.from_user.id):
         bot.reply_to(
             message,
-            "🔒 *Segundo Cerebro protegido*\n\n"
+            "🔒 <b>Segundo Cerebro protegido</b>\n\n"
             "Para enviar archivos a Google Drive, primero ingresa la clave de acceso:\n"
-            "`/acceso TU_CLAVE`",
-            parse_mode="Markdown",
+            "<code>/acceso TU_CLAVE</code>",
+            parse_mode="HTML",
         )
         return
 
+    ayuda_admin = (
+        "\n• <code>/usuarios</code> — Ver o revocar accesos"
+        if es_admin(message.from_user.id)
+        else ""
+    )
     bot.reply_to(
         message,
-        "🧠 *Segundo Cerebro conectado a Google Drive*\n\n"
-        "Reenvíame cualquier **PDF, documento, imagen, video, enlace o nota** "
-        "(puedes añadir `#etiquetas` en el mensaje) y elige la carpeta donde guardarlo.",
-        parse_mode="Markdown",
+        "🧠 <b>Segundo Cerebro conectado a Google Drive</b>\n\n"
+        "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), enlace o nota</b> "
+        "(puedes añadir <code>#etiquetas</code>) y elige en qué carpeta guardarlo.\n\n"
+        "<b>Comandos disponibles:</b>\n"
+        "• <code>/buscar palabra o #etiqueta</code> — Buscar en Drive"
+        f"{ayuda_admin}",
+        parse_mode="HTML",
     )
 
 
@@ -123,8 +285,8 @@ def handle_document(message):
     if not esta_autorizado(message.from_user.id):
         bot.reply_to(
             message,
-            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
-            parse_mode="Markdown",
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
         )
         return
 
@@ -134,12 +296,17 @@ def handle_document(message):
         return
 
     etiquetas = extraer_etiquetas(message.caption)
-    info_tags = f"\nEtiquetas: {' '.join(f'`{t}`' for t in etiquetas)}" if etiquetas else ""
+    info_tags = (
+        f"\nEtiquetas: {' '.join(f'<code>{esc(t)}</code>' for t in etiquetas)}"
+        if etiquetas
+        else ""
+    )
 
     bot.reply_to(
         message,
-        f"📄 Documento recibido: `{doc.file_name}`{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
-        parse_mode="Markdown",
+        f"📄 Documento recibido: <code>{esc(doc.file_name)}</code>{info_tags}\n"
+        "¿En qué carpeta de Drive lo guardamos?",
+        parse_mode="HTML",
         reply_markup=teclado_categorias(),
     )
 
@@ -149,18 +316,22 @@ def handle_photo(message):
     if not esta_autorizado(message.from_user.id):
         bot.reply_to(
             message,
-            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
-            parse_mode="Markdown",
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
         )
         return
 
     etiquetas = extraer_etiquetas(message.caption)
-    info_tags = f"\nEtiquetas: {' '.join(f'`{t}`' for t in etiquetas)}" if etiquetas else ""
+    info_tags = (
+        f"\nEtiquetas: {' '.join(f'<code>{esc(t)}</code>' for t in etiquetas)}"
+        if etiquetas
+        else ""
+    )
 
     bot.reply_to(
         message,
         f"🖼️ Imagen recibida{info_tags}\n¿En qué carpeta de Drive la guardamos?",
-        parse_mode="Markdown",
+        parse_mode="HTML",
         reply_markup=teclado_categorias(),
     )
 
@@ -170,8 +341,8 @@ def handle_video(message):
     if not esta_autorizado(message.from_user.id):
         bot.reply_to(
             message,
-            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
-            parse_mode="Markdown",
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
         )
         return
 
@@ -181,12 +352,47 @@ def handle_video(message):
         return
 
     etiquetas = extraer_etiquetas(message.caption)
-    info_tags = f"\nEtiquetas: {' '.join(f'`{t}`' for t in etiquetas)}" if etiquetas else ""
+    info_tags = (
+        f"\nEtiquetas: {' '.join(f'<code>{esc(t)}</code>' for t in etiquetas)}"
+        if etiquetas
+        else ""
+    )
 
     bot.reply_to(
         message,
         f"🎬 Video recibido{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
-        parse_mode="Markdown",
+        parse_mode="HTML",
+        reply_markup=teclado_categorias(),
+    )
+
+
+@bot.message_handler(content_types=["audio", "voice"])
+def handle_audio(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    media_obj = message.audio or message.voice
+    if media_obj.file_size and media_obj.file_size > MAX_FILE_BYTES:
+        bot.reply_to(message, "⚠️ El audio supera el límite de 20 MB permitido por Telegram.")
+        return
+
+    etiquetas = extraer_etiquetas(message.caption)
+    info_tags = (
+        f"\nEtiquetas: {' '.join(f'<code>{esc(t)}</code>' for t in etiquetas)}"
+        if etiquetas
+        else ""
+    )
+    icono = "🎵 Audio" if message.audio else "🎙️ Nota de voz"
+
+    bot.reply_to(
+        message,
+        f"{icono} recibido{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
+        parse_mode="HTML",
         reply_markup=teclado_categorias(),
     )
 
@@ -196,8 +402,8 @@ def handle_text(message):
     if not esta_autorizado(message.from_user.id):
         bot.reply_to(
             message,
-            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
-            parse_mode="Markdown",
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
         )
         return
 
@@ -215,6 +421,25 @@ def handle_text(message):
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback(call):
+    if call.data.startswith("revocar|"):
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(call.id, "⛔ Solo el administrador puede revocar.", show_alert=True)
+            return
+
+        uid_a_revocar = call.data.split("|", 1)[1]
+        eliminar_autorizado(uid_a_revocar)
+        bot.answer_callback_query(call.id, "✅ Acceso revocado.")
+
+        texto, markup = construir_vista_usuarios()
+        bot.edit_message_text(
+            texto,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
     if not esta_autorizado(call.from_user.id):
         bot.answer_callback_query(call.id, "⛔ Acceso no autorizado.", show_alert=True)
         return
@@ -240,10 +465,10 @@ def handle_callback(call):
 
     categoria = call.data.split("|", 1)[1]
     bot.edit_message_text(
-        f"⏳ Subiendo a *Segundo Cerebro Bot / {categoria}*...",
+        f"⏳ Subiendo a <b>Segundo Cerebro Bot / {esc(categoria)}</b>...",
         chat_id=call.message.chat.id,
         message_id=call.message.message_id,
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
     try:
@@ -272,6 +497,19 @@ def handle_callback(call):
             contenido = bot.download_file(file_info.file_path)
             etiquetas = extraer_etiquetas(orig.caption)
 
+        elif orig.audio or orig.voice:
+            media_obj = orig.audio or orig.voice
+            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            if orig.audio:
+                nombre = orig.audio.file_name or f"audio_{fecha_str}.mp3"
+                mime_type = orig.audio.mime_type or "audio/mpeg"
+            else:
+                nombre = f"nota_voz_{fecha_str}.ogg"
+                mime_type = orig.voice.mime_type or "audio/ogg"
+            file_info = bot.get_file(media_obj.file_id)
+            contenido = bot.download_file(file_info.file_path)
+            etiquetas = extraer_etiquetas(orig.caption)
+
         else:
             texto = (orig.text or "").strip()
             es_enlace = bool(re.search(r"https?://\S+", texto))
@@ -291,27 +529,32 @@ def handle_callback(call):
         archivo_drive = subir_archivo_memoria(
             contenido, nombre, mime_type, categoria, etiquetas
         )
-        tags_texto = " ".join(f"`{t}`" for t in etiquetas) if etiquetas else "Sin etiquetas"
+        tags_texto = (
+            " ".join(f"<code>{esc(t)}</code>" for t in etiquetas)
+            if etiquetas
+            else "Sin etiquetas"
+        )
         enlace_drive = archivo_drive.get("webViewLink", "")
+        nombre_final = esc(archivo_drive.get("name", nombre))
 
         bot.edit_message_text(
-            f"✅ *Guardado en Google Drive*\n\n"
-            f"📁 Carpeta: `Segundo Cerebro Bot / {categoria}`\n"
-            f"📄 Archivo: `{archivo_drive.get('name', nombre)}`\n"
+            f"✅ <b>Guardado en Google Drive</b>\n\n"
+            f"📁 Carpeta: <code>Segundo Cerebro Bot / {esc(categoria)}</code>\n"
+            f"📄 Archivo: <code>{nombre_final}</code>\n"
             f"🏷️ Etiquetas: {tags_texto}\n"
-            f"🔗 [Abrir en Google Drive]({enlace_drive})",
+            f'🔗 <a href="{enlace_drive}">Abrir en Google Drive</a>',
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
-            parse_mode="Markdown",
+            parse_mode="HTML",
             disable_web_page_preview=True,
         )
 
     except Exception as e:
         bot.edit_message_text(
-            f"❌ Error al subir a Google Drive:\n`{str(e)}`",
+            f"❌ Error al subir a Google Drive:\n<code>{esc(e)}</code>",
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
 
 
@@ -323,6 +566,45 @@ def telegram_webhook():
         bot.process_new_updates([update])
         return "", 200
     abort(403)
+
+
+@app.route("/github-webhook", methods=["POST"])
+def github_webhook():
+    if not GITHUB_SECRET:
+        abort(403)
+
+    firma_header = request.headers.get("X-Hub-Signature-256", "")
+    payload = request.get_data()
+    firma_esperada = (
+        "sha256="
+        + hmac.new(
+            GITHUB_SECRET.encode("utf-8"), payload, hashlib.sha256
+        ).hexdigest()
+    )
+
+    if not hmac.compare_digest(firma_header, firma_esperada):
+        abort(403)
+
+    evento = request.headers.get("X-GitHub-Event", "")
+    if evento == "ping":
+        return {"status": "pong"}, 200
+
+    if evento == "push":
+        try:
+            resultado = subprocess.run(
+                ["git", "-C", BASE_DIR, "pull"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            # Actualiza la fecha del archivo WSGI para que PythonAnywhere recargue la app solo
+            if os.path.exists(WSGI_PATH):
+                os.utime(WSGI_PATH, None)
+            return {"status": "ok", "output": resultado.stdout.strip()}, 200
+        except subprocess.CalledProcessError as err:
+            return {"status": "error", "detail": err.stderr.strip()}, 500
+
+    return {"status": "ignored"}, 200
 
 
 @app.route("/")
