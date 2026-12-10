@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from datetime import datetime
@@ -8,10 +9,39 @@ from drive_service import subir_archivo_memoria
 
 TOKEN = os.environ.get("BOT_TOKEN")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "ruta_secreta_cerebro_2026")
+ACCESS_KEY = os.environ.get("ACCESS_KEY", "cerebro2026")
 MAX_FILE_BYTES = 20 * 1024 * 1024  # Límite de 20 MB de la API de bots de Telegram
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+AUTH_FILE = os.path.join(BASE_DIR, "authorized_users.json")
 
 bot = telebot.TeleBot(TOKEN, threaded=False)
 app = Flask(__name__)
+
+
+def cargar_autorizados() -> dict:
+    if not os.path.exists(AUTH_FILE):
+        return {}
+    try:
+        with open(AUTH_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def guardar_autorizado(user) -> None:
+    autorizados = cargar_autorizados()
+    autorizados[str(user.id)] = {
+        "nombre": user.first_name or "Usuario",
+        "username": user.username or "",
+        "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(AUTH_FILE, "w", encoding="utf-8") as f:
+        json.dump(autorizados, f, indent=2, ensure_ascii=False)
+
+
+def esta_autorizado(user_id: int) -> bool:
+    return str(user_id) in cargar_autorizados()
 
 
 def extraer_etiquetas(texto: str) -> list:
@@ -32,8 +62,52 @@ def teclado_categorias() -> InlineKeyboardMarkup:
     return markup
 
 
+@bot.message_handler(commands=["acceso"])
+def handle_acceso(message):
+    partes = (message.text or "").strip().split(maxsplit=1)
+    if len(partes) < 2:
+        bot.reply_to(
+            message,
+            "🔑 Escribe el comando seguido de la clave.\nEjemplo: `/acceso tu_clave`",
+            parse_mode="Markdown",
+        )
+        return
+
+    clave_ingresada = partes[1].strip()
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        pass
+
+    if clave_ingresada == ACCESS_KEY:
+        guardar_autorizado(message.from_user)
+        bot.send_message(
+            message.chat.id,
+            "✅ *Acceso concedido.*\n\n"
+            "Ya puedes enviarme **PDFs, documentos, imágenes, enlaces o notas** "
+            "(con `#etiquetas` opcionales) para guardarlos en Google Drive.",
+            parse_mode="Markdown",
+        )
+    else:
+        bot.send_message(
+            message.chat.id,
+            "⛔ Clave incorrecta. Inténtalo nuevamente con `/acceso tu_clave`.",
+            parse_mode="Markdown",
+        )
+
+
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 *Segundo Cerebro protegido*\n\n"
+            "Para enviar archivos a Google Drive, primero ingresa la clave de acceso:\n"
+            "`/acceso TU_CLAVE`",
+            parse_mode="Markdown",
+        )
+        return
+
     bot.reply_to(
         message,
         "🧠 *Segundo Cerebro conectado a Google Drive*\n\n"
@@ -45,6 +119,14 @@ def send_welcome(message):
 
 @bot.message_handler(content_types=["document"])
 def handle_document(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
+            parse_mode="Markdown",
+        )
+        return
+
     doc = message.document
     if doc.file_size and doc.file_size > MAX_FILE_BYTES:
         bot.reply_to(message, "⚠️ El archivo supera el límite de 20 MB permitido por Telegram.")
@@ -63,6 +145,14 @@ def handle_document(message):
 
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
+            parse_mode="Markdown",
+        )
+        return
+
     etiquetas = extraer_etiquetas(message.caption)
     info_tags = f"\nEtiquetas: {' '.join(etiquetas)}" if etiquetas else ""
 
@@ -76,6 +166,14 @@ def handle_photo(message):
 
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa `/acceso TU_CLAVE` para poder enviar archivos.",
+            parse_mode="Markdown",
+        )
+        return
+
     texto = message.text.strip()
     es_enlace = bool(re.search(r"https?://\S+", texto))
     tipo = "Enlace" if es_enlace else "Nota"
@@ -90,6 +188,10 @@ def handle_text(message):
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback(call):
+    if not esta_autorizado(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ Acceso no autorizado.", show_alert=True)
+        return
+
     bot.answer_callback_query(call.id)
 
     if call.data == "cancelar":
@@ -124,7 +226,6 @@ def handle_callback(call):
             file_info = bot.get_file(orig.document.file_id)
             contenido = bot.download_file(file_info.file_path)
             etiquetas = extraer_etiquetas(orig.caption)
-            tipo = "Documento"
 
         elif orig.photo:
             foto = orig.photo[-1]
@@ -134,7 +235,6 @@ def handle_callback(call):
             file_info = bot.get_file(foto.file_id)
             contenido = bot.download_file(file_info.file_path)
             etiquetas = extraer_etiquetas(orig.caption)
-            tipo = "Imagen"
 
         else:
             texto = (orig.text or "").strip()
