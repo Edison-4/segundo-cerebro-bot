@@ -48,8 +48,8 @@ def cargar_autorizados() -> dict:
 def guardar_autorizado(user) -> None:
     autorizados = cargar_autorizados()
     autorizados[str(user.id)] = {
-        "nombre": user.first_name or "Usuario",
-        "username": user.username or "",
+        "nombre": (user.first_name or "Usuario").strip(),
+        "username": (user.username or "").strip(),
         "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     with open(AUTH_FILE, "w", encoding="utf-8") as f:
@@ -76,6 +76,22 @@ def extraer_etiquetas(texto: str) -> list:
     return re.findall(r"#\w+", texto)
 
 
+def texto_menu_inicio(user_id: int) -> str:
+    ayuda_admin = (
+        "\n• <code>/usuarios</code> — Ver o revocar accesos"
+        if es_admin(user_id)
+        else ""
+    )
+    return (
+        "🧠 <b>Segundo Cerebro conectado a Google Drive</b>\n\n"
+        "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), enlace o nota</b> "
+        "(puedes añadir <code>#etiquetas</code>) y elige en qué carpeta guardarlo.\n\n"
+        "<b>Comandos disponibles:</b>\n"
+        "• <code>/buscar palabra o #etiqueta</code> — Buscar en Drive"
+        f"{ayuda_admin}"
+    )
+
+
 def teclado_categorias() -> InlineKeyboardMarkup:
     markup = InlineKeyboardMarkup(row_width=2)
     markup.add(
@@ -90,36 +106,45 @@ def teclado_categorias() -> InlineKeyboardMarkup:
 
 def construir_vista_usuarios():
     autorizados = cargar_autorizados()
-    if not autorizados:
-        return (
-            "👥 <b>Usuarios autorizados</b>\n\n"
-            "Ningún usuario invitado ha ingresado con clave todavía.",
-            None,
-        )
-
-    lineas = ["👥 <b>Usuarios con acceso activo:</b>\n"]
     markup = InlineKeyboardMarkup(row_width=1)
 
-    for uid, datos in autorizados.items():
-        nombre = esc(datos.get("nombre", "Usuario"))
-        username = datos.get("username", "")
-        user_tag = f" (@{esc(username)})" if username else ""
-        fecha = esc(datos.get("fecha", ""))
-        etiqueta_admin = " <i>[Admin]</i>" if uid == ADMIN_ID else ""
-
-        lineas.append(
-            f"• <b>{nombre}</b>{user_tag}{etiqueta_admin}\n"
-            f"  ID: <code>{esc(uid)}</code> | Desde: {fecha}"
+    if not autorizados:
+        texto = (
+            "👥 <b>Usuarios autorizados</b>\n\n"
+            "Ningún usuario invitado ha ingresado con clave todavía."
         )
-        if uid != ADMIN_ID:
-            markup.add(
-                InlineKeyboardButton(
-                    f"🚫 Revocar acceso a {datos.get('nombre', uid)}",
-                    callback_data=f"revocar|{uid}",
-                )
-            )
+    else:
+        lineas = ["👥 <b>Usuarios con acceso activo:</b>\n"]
+        for uid, datos in autorizados.items():
+            nombre_limpio = (datos.get("nombre") or "Usuario").strip()
+            nombre = esc(nombre_limpio)
+            username = (datos.get("username") or "").strip()
+            user_tag = f" (@{esc(username)})" if username else ""
+            fecha = esc(datos.get("fecha", ""))
+            etiqueta_admin = " <i>[Admin]</i>" if uid == ADMIN_ID else ""
 
-    return "\n".join(lineas), markup
+            lineas.append(
+                f"• <b>{nombre}</b>{user_tag}{etiqueta_admin}\n"
+                f"  ID: <code>{esc(uid)}</code> | Desde: {fecha}"
+            )
+            if uid != ADMIN_ID:
+                markup.add(
+                    InlineKeyboardButton(
+                        f"🚫 Revocar acceso a {nombre_limpio}",
+                        callback_data=f"revocar|{uid}",
+                    )
+                )
+        texto = "\n".join(lineas)
+
+    markup.row(
+        InlineKeyboardButton("🔄 Actualizar", callback_data="usr_actualizar"),
+        InlineKeyboardButton("🔙 Volver al inicio", callback_data="usr_inicio"),
+    )
+    markup.row(
+        InlineKeyboardButton("✖️ Cerrar", callback_data="usr_cerrar"),
+    )
+
+    return texto, markup
 
 
 @bot.message_handler(commands=["mi_id"])
@@ -263,19 +288,9 @@ def send_welcome(message):
         )
         return
 
-    ayuda_admin = (
-        "\n• <code>/usuarios</code> — Ver o revocar accesos"
-        if es_admin(message.from_user.id)
-        else ""
-    )
     bot.reply_to(
         message,
-        "🧠 <b>Segundo Cerebro conectado a Google Drive</b>\n\n"
-        "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), enlace o nota</b> "
-        "(puedes añadir <code>#etiquetas</code>) y elige en qué carpeta guardarlo.\n\n"
-        "<b>Comandos disponibles:</b>\n"
-        "• <code>/buscar palabra o #etiqueta</code> — Buscar en Drive"
-        f"{ayuda_admin}",
+        texto_menu_inicio(message.from_user.id),
         parse_mode="HTML",
     )
 
@@ -431,12 +446,61 @@ def handle_callback(call):
         bot.answer_callback_query(call.id, "✅ Acceso revocado.")
 
         texto, markup = construir_vista_usuarios()
+        try:
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception:
+            pass
+        return
+
+    if call.data == "usr_actualizar":
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(call.id, "⛔ Solo el administrador.", show_alert=True)
+            return
+
+        bot.answer_callback_query(call.id, "🔄 Lista actualizada.")
+        texto, markup = construir_vista_usuarios()
+        try:
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception:
+            pass
+        return
+
+    if call.data == "usr_inicio":
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(call.id, "⛔ Solo el administrador.", show_alert=True)
+            return
+
+        bot.answer_callback_query(call.id)
         bot.edit_message_text(
-            texto,
+            texto_menu_inicio(call.from_user.id),
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
             parse_mode="HTML",
-            reply_markup=markup,
+        )
+        return
+
+    if call.data == "usr_cerrar":
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(call.id, "⛔ Solo el administrador.", show_alert=True)
+            return
+
+        bot.answer_callback_query(call.id, "Panel cerrado.")
+        bot.edit_message_text(
+            "🔒 Panel de usuarios cerrado.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
         )
         return
 
@@ -597,7 +661,6 @@ def github_webhook():
                 text=True,
                 check=True,
             )
-            # Actualiza la fecha del archivo WSGI para que PythonAnywhere recargue la app solo
             if os.path.exists(WSGI_PATH):
                 os.utime(WSGI_PATH, None)
             return {"status": "ok", "output": resultado.stdout.strip()}, 200
