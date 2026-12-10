@@ -8,7 +8,7 @@ from googleapiclient.http import MediaIoBaseUpload
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH = os.path.join(BASE_DIR, "token.json")
-CREDS_PATH = os.path.join(BASE_DIR, "credentials.json")
+CARPETA_RAIZ = "Segundo Cerebro Bot"
 
 
 def obtener_servicio_drive():
@@ -20,7 +20,7 @@ def obtener_servicio_drive():
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-def obtener_o_crear_carpeta(service, nombre_carpeta: str, parent_id: str = None) -> str:
+def buscar_carpeta_id(service, nombre_carpeta: str, parent_id: str = None):
     query = (
         f"mimeType='application/vnd.google-apps.folder' "
         f"and name='{nombre_carpeta}' and trashed=false"
@@ -28,10 +28,19 @@ def obtener_o_crear_carpeta(service, nombre_carpeta: str, parent_id: str = None)
     if parent_id:
         query += f" and '{parent_id}' in parents"
 
-    resultados = service.files().list(q=query, spaces="drive", fields="files(id, name)").execute()
+    resultados = (
+        service.files()
+        .list(q=query, spaces="drive", fields="files(id, name)")
+        .execute()
+    )
     archivos = resultados.get("files", [])
-    if archivos:
-        return archivos[0]["id"]
+    return archivos[0]["id"] if archivos else None
+
+
+def obtener_o_crear_carpeta(service, nombre_carpeta: str, parent_id: str = None) -> str:
+    existente_id = buscar_carpeta_id(service, nombre_carpeta, parent_id)
+    if existente_id:
+        return existente_id
 
     metadata = {
         "name": nombre_carpeta,
@@ -52,11 +61,15 @@ def subir_archivo_memoria(
     etiquetas: list,
 ) -> dict:
     service = obtener_servicio_drive()
-    carpeta_raiz_id = obtener_o_crear_carpeta(service, "Segundo Cerebro Bot")
-    subcarpeta_id = obtener_o_crear_carpeta(service, categoria, parent_id=carpeta_raiz_id)
+    carpeta_raiz_id = obtener_o_crear_carpeta(service, CARPETA_RAIZ)
+    subcarpeta_id = obtener_o_crear_carpeta(
+        service, categoria, parent_id=carpeta_raiz_id
+    )
 
     descripcion = (
-        f"Etiquetas: {' '.join(etiquetas)}" if etiquetas else "Guardado desde Telegram Bot"
+        f"Etiquetas: {' '.join(etiquetas)}"
+        if etiquetas
+        else "Guardado desde Telegram Bot"
     )
     metadata = {
         "name": nombre_archivo,
@@ -73,3 +86,59 @@ def subir_archivo_memoria(
         .execute()
     )
     return archivo
+
+
+def buscar_en_drive(consulta: str, limite: int = 10) -> list:
+    service = obtener_servicio_drive()
+    carpeta_raiz_id = buscar_carpeta_id(service, CARPETA_RAIZ)
+    if not carpeta_raiz_id:
+        return []
+
+    subcarpetas_res = (
+        service.files()
+        .list(
+            q=(
+                f"mimeType='application/vnd.google-apps.folder' "
+                f"and '{carpeta_raiz_id}' in parents and trashed=false"
+            ),
+            spaces="drive",
+            fields="files(id, name)",
+        )
+        .execute()
+    )
+    mapa_carpetas = {
+        c["id"]: c["name"] for c in subcarpetas_res.get("files", [])
+    }
+    mapa_carpetas[carpeta_raiz_id] = "Raíz"
+
+    consulta_segura = consulta.replace("\\", "\\\\").replace("'", "\\'")
+    query = (
+        f"(name contains '{consulta_segura}' or fullText contains '{consulta_segura}') "
+        f"and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+    )
+
+    resultados = (
+        service.files()
+        .list(
+            q=query,
+            spaces="drive",
+            pageSize=30,
+            orderBy="createdTime desc",
+            fields="files(id, name, webViewLink, parents, createdTime)",
+        )
+        .execute()
+    )
+
+    encontrados = []
+    for item in resultados.get("files", []):
+        padres = item.get("parents", [])
+        categoria = next(
+            (mapa_carpetas[p] for p in padres if p in mapa_carpetas), None
+        )
+        if categoria:
+            item["categoria"] = categoria
+            encontrados.append(item)
+            if len(encontrados) >= limite:
+                break
+
+    return encontrados
