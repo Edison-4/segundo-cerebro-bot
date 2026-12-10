@@ -1,15 +1,15 @@
 import os
 import re
+from datetime import datetime
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, Update
 from flask import Flask, request, abort
-from drive_service import guardar_en_drive_pendiente
+from drive_service import subir_archivo_memoria
 
 TOKEN = os.environ.get("BOT_TOKEN")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "ruta_secreta_cerebro_2026")
 MAX_FILE_BYTES = 20 * 1024 * 1024  # Límite de 20 MB de la API de bots de Telegram
 
-# threaded=False es obligatorio en PythonAnywhere para evitar conflictos en WSGI
 bot = telebot.TeleBot(TOKEN, threaded=False)
 app = Flask(__name__)
 
@@ -20,16 +20,14 @@ def extraer_etiquetas(texto: str) -> list:
     return re.findall(r"#\w+", texto)
 
 
-def teclado_categorias(tipo: str, nombre_corto: str) -> InlineKeyboardMarkup:
+def teclado_categorias() -> InlineKeyboardMarkup:
     markup = InlineKeyboardMarkup(row_width=2)
-    # callback_data tiene un límite de 64 bytes en Telegram
-    resumen = nombre_corto[:25]
     markup.add(
-        InlineKeyboardButton("📂 Estudio", callback_data=f"cat|Estudio|{tipo}|{resumen}"),
-        InlineKeyboardButton("🧾 Finanzas", callback_data=f"cat|Finanzas|{tipo}|{resumen}"),
-        InlineKeyboardButton("💡 Ideas", callback_data=f"cat|Ideas|{tipo}|{resumen}"),
-        InlineKeyboardButton("🔗 Recursos", callback_data=f"cat|Recursos|{tipo}|{resumen}"),
-        InlineKeyboardButton("🗑️ Descartar", callback_data="cancelar")
+        InlineKeyboardButton("📂 Estudio", callback_data="cat|Estudio"),
+        InlineKeyboardButton("🧾 Finanzas", callback_data="cat|Finanzas"),
+        InlineKeyboardButton("💡 Ideas", callback_data="cat|Ideas"),
+        InlineKeyboardButton("🔗 Recursos", callback_data="cat|Recursos"),
+        InlineKeyboardButton("🗑️ Descartar", callback_data="cancelar"),
     )
     return markup
 
@@ -38,10 +36,10 @@ def teclado_categorias(tipo: str, nombre_corto: str) -> InlineKeyboardMarkup:
 def send_welcome(message):
     bot.reply_to(
         message,
-        "🧠 *Segundo Cerebro activo*\n\n"
+        "🧠 *Segundo Cerebro conectado a Google Drive*\n\n"
         "Reenvíame cualquier **PDF, documento, imagen, enlace o nota** "
-        "(puedes añadir `#etiquetas` en el mensaje) y elige en qué carpeta de Drive guardarlo.",
-        parse_mode="Markdown"
+        "(puedes añadir `#etiquetas` en el mensaje) y elige la carpeta donde guardarlo.",
+        parse_mode="Markdown",
     )
 
 
@@ -53,27 +51,26 @@ def handle_document(message):
         return
 
     etiquetas = extraer_etiquetas(message.caption)
-    info_tags = f"\nEtiquetas detectadas: {' '.join(etiquetas)}" if etiquetas else ""
+    info_tags = f"\nEtiquetas: {' '.join(etiquetas)}" if etiquetas else ""
 
     bot.reply_to(
         message,
-        f"📄 Documento recibido: `{doc.file_name}`{info_tags}\n¿En qué carpeta lo guardamos?",
+        f"📄 Documento recibido: `{doc.file_name}`{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
         parse_mode="Markdown",
-        reply_markup=teclado_categorias("Documento", doc.file_name)
+        reply_markup=teclado_categorias(),
     )
 
 
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
     etiquetas = extraer_etiquetas(message.caption)
-    nombre_foto = f"imagen_{message.message_id}.jpg"
-    info_tags = f"\nEtiquetas detectadas: {' '.join(etiquetas)}" if etiquetas else ""
+    info_tags = f"\nEtiquetas: {' '.join(etiquetas)}" if etiquetas else ""
 
     bot.reply_to(
         message,
-        f"🖼️ Imagen recibida (`{nombre_foto}`){info_tags}\n¿En qué carpeta la guardamos?",
+        f"🖼️ Imagen recibida{info_tags}\n¿En qué carpeta de Drive la guardamos?",
         parse_mode="Markdown",
-        reply_markup=teclado_categorias("Imagen", nombre_foto)
+        reply_markup=teclado_categorias(),
     )
 
 
@@ -86,8 +83,8 @@ def handle_text(message):
 
     bot.reply_to(
         message,
-        f"{icono} {tipo} recibido.\n¿Cómo quieres archivarlo?",
-        reply_markup=teclado_categorias(tipo, texto)
+        f"{icono} {tipo} recibido.\n¿En qué carpeta de Drive lo guardamos?",
+        reply_markup=teclado_categorias(),
     )
 
 
@@ -99,20 +96,87 @@ def handle_callback(call):
         bot.edit_message_text(
             "❌ Elemento descartado.",
             chat_id=call.message.chat.id,
-            message_id=call.message.message_id
+            message_id=call.message.message_id,
         )
         return
 
-    _, categoria, tipo, nombre = call.data.split("|", 3)
-    etiquetas = extraer_etiquetas(call.message.reply_to_message.text or call.message.reply_to_message.caption or "")
-    resultado = guardar_en_drive_pendiente(tipo, nombre, categoria, etiquetas)
+    orig = call.message.reply_to_message
+    if not orig:
+        bot.edit_message_text(
+            "⚠️ No se encontró el mensaje original. Reenvíalo nuevamente.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+        return
 
+    categoria = call.data.split("|", 1)[1]
     bot.edit_message_text(
-        f"✅ *Registrado*\n\n{resultado}",
+        f"⏳ Subiendo a *Segundo Cerebro Bot / {categoria}*...",
         chat_id=call.message.chat.id,
         message_id=call.message.message_id,
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
+
+    try:
+        if orig.document:
+            nombre = orig.document.file_name or f"documento_{orig.message_id}"
+            mime_type = orig.document.mime_type or "application/octet-stream"
+            file_info = bot.get_file(orig.document.file_id)
+            contenido = bot.download_file(file_info.file_path)
+            etiquetas = extraer_etiquetas(orig.caption)
+            tipo = "Documento"
+
+        elif orig.photo:
+            foto = orig.photo[-1]
+            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            nombre = f"imagen_{fecha_str}.jpg"
+            mime_type = "image/jpeg"
+            file_info = bot.get_file(foto.file_id)
+            contenido = bot.download_file(file_info.file_path)
+            etiquetas = extraer_etiquetas(orig.caption)
+            tipo = "Imagen"
+
+        else:
+            texto = (orig.text or "").strip()
+            es_enlace = bool(re.search(r"https?://\S+", texto))
+            tipo = "Enlace" if es_enlace else "Nota"
+            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            nombre = f"{tipo.lower()}_{fecha_str}.txt"
+            mime_type = "text/plain"
+            etiquetas = extraer_etiquetas(texto)
+            cuerpo = (
+                f"Tipo: {tipo}\n"
+                f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"Etiquetas: {' '.join(etiquetas) if etiquetas else 'Sin etiquetas'}\n\n"
+                f"{texto}\n"
+            )
+            contenido = cuerpo.encode("utf-8")
+
+        archivo_drive = subir_archivo_memoria(
+            contenido, nombre, mime_type, categoria, etiquetas
+        )
+        tags_texto = " ".join(etiquetas) if etiquetas else "Sin etiquetas"
+        enlace_drive = archivo_drive.get("webViewLink", "")
+
+        bot.edit_message_text(
+            f"✅ *Guardado en Google Drive*\n\n"
+            f"📁 Carpeta: `Segundo Cerebro Bot / {categoria}`\n"
+            f"📄 Archivo: `{archivo_drive.get('name', nombre)}`\n"
+            f"🏷️ Etiquetas: {tags_texto}\n"
+            f"🔗 [Abrir en Google Drive]({enlace_drive})",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="Markdown",
+            disable_web_page_preview=True,
+        )
+
+    except Exception as e:
+        bot.edit_message_text(
+            f"❌ Error al subir a Google Drive:\n`{str(e)}`",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="Markdown",
+        )
 
 
 @app.route(f"/{WEBHOOK_SECRET}", methods=["POST"])
