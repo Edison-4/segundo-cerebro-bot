@@ -39,6 +39,14 @@ def buscar_carpeta_id(service, nombre_carpeta: str, parent_id: str = None):
     return archivos[0]["id"] if archivos else None
 
 
+def obtener_id_categoria(categoria: str):
+    service = obtener_servicio_drive()
+    carpeta_raiz_id = buscar_carpeta_id(service, CARPETA_RAIZ)
+    if not carpeta_raiz_id:
+        return None
+    return buscar_carpeta_id(service, categoria, parent_id=carpeta_raiz_id)
+
+
 def obtener_o_crear_carpeta(service, nombre_carpeta: str, parent_id: str = None) -> str:
     existente_id = buscar_carpeta_id(service, nombre_carpeta, parent_id)
     if existente_id:
@@ -74,8 +82,27 @@ def listar_subcarpetas(categoria: str) -> list:
             ),
             spaces="drive",
             orderBy="name",
-            pageSize=20,
+            pageSize=25,
             fields="files(id, name)",
+        )
+        .execute()
+    )
+    return res.get("files", [])
+
+
+def listar_archivos_en_carpeta(folder_id: str, limite: int = 12) -> list:
+    service = obtener_servicio_drive()
+    res = (
+        service.files()
+        .list(
+            q=(
+                f"'{folder_id}' in parents "
+                f"and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+            ),
+            spaces="drive",
+            orderBy="createdTime desc",
+            pageSize=limite,
+            fields="files(id, name, webViewLink, size)",
         )
         .execute()
     )
@@ -338,13 +365,14 @@ def obtener_estadisticas_drive() -> dict:
 
 
 def enviar_a_papelera_drive(file_id: str) -> str:
+    """Envía un archivo o una subcarpeta completa a la Papelera de Google Drive."""
     service = obtener_servicio_drive()
     actualizado = (
         service.files()
         .update(fileId=file_id, body={"trashed": True}, fields="id, name")
         .execute()
     )
-    return actualizado.get("name", "Archivo")
+    return actualizado.get("name", "Elemento")
 
 
 def vaciar_carpeta_drive(categoria: str = "TODAS") -> int:
