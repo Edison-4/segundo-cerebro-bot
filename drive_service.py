@@ -84,7 +84,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
 
     requests_batch = []
 
-    # 1. Renombrar la primera pestaña a 'Registros' si aún tiene el nombre por defecto
     if HOJA_REGISTROS not in mapa_hojas and hojas:
         primer_id = hojas[0]["properties"]["sheetId"]
         requests_batch.append(
@@ -97,7 +96,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
         )
         mapa_hojas[HOJA_REGISTROS] = primer_id
 
-    # 2. Crear la pestaña 'Resumen' si aún no existe
     creando_resumen = HOJA_RESUMEN not in mapa_hojas
     if creando_resumen:
         requests_batch.append(
@@ -122,7 +120,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
             if "addSheet" in reply:
                 mapa_hojas[HOJA_RESUMEN] = reply["addSheet"]["properties"]["sheetId"]
 
-    # 3. Verificar encabezados en 'Registros'
     encabezados_reg = [
         [
             "Fecha y Hora",
@@ -142,7 +139,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
         body={"values": encabezados_reg},
     ).execute()
 
-    # 4. Poblar fórmulas y formato en 'Resumen' cuando se crea por primera vez
     if creando_resumen:
         datos_resumen = [
             ["RESUMEN AUTOMÁTICO — SEGUNDO CEREBRO BOT", "", "", "", "", ""],
@@ -210,7 +206,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
             color_azul = {"red": 0.16, "green": 0.33, "blue": 0.58}
             color_blanco = {"red": 1.0, "green": 1.0, "blue": 1.0}
             formato_requests = [
-                # Título principal en negrita
                 {
                     "repeatCell": {
                         "range": {
@@ -228,7 +223,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
                         "fields": "userEnteredFormat.textFormat",
                     }
                 },
-                # Encabezados con fondo azul y texto blanco
                 *[
                     {
                         "repeatCell": {
@@ -258,7 +252,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
                         (14, 0, 2),
                     ]
                 ],
-                # Formato porcentaje en C10:C13
                 {
                     "repeatCell": {
                         "range": {
@@ -276,7 +269,6 @@ def asegurar_estructura_bitacora(sheets_service, sheet_id: str) -> None:
                         "fields": "userEnteredFormat.numberFormat",
                     }
                 },
-                # Ajuste automático de ancho de columnas
                 {
                     "autoResizeDimensions": {
                         "dimensions": {
@@ -334,6 +326,60 @@ def obtener_o_crear_bitacora() -> dict:
     sheets_service = obtener_servicio_sheets()
     asegurar_estructura_bitacora(sheets_service, sheet_id)
     return {"id": sheet_id, "url": url}
+
+
+def obtener_resumen_bitacora() -> dict:
+    """Lee los valores calculados de la pestaña 'Resumen' en Google Sheets."""
+    info_sheet = obtener_o_crear_bitacora()
+    sheets_service = obtener_servicio_sheets()
+
+    res = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=info_sheet["id"], range=f"'{HOJA_RESUMEN}'!A1:F35")
+        .execute()
+    )
+    filas = res.get("values", [])
+
+    def val(r: int, c: int, default: str = "") -> str:
+        if r < len(filas) and c < len(filas[r]):
+            dato = str(filas[r][c]).strip()
+            return dato if dato else default
+        return default
+
+    categorias = []
+    for r in range(9, 13):
+        nombre = val(r, 0)
+        if nombre:
+            categorias.append(
+                {
+                    "nombre": nombre,
+                    "cantidad": val(r, 1, "0"),
+                    "porcentaje": val(r, 2, "0.0%"),
+                }
+            )
+
+    top_carpetas = []
+    for r in range(4, 14):
+        ruta = val(r, 4)
+        if ruta and ruta != "Sin datos":
+            top_carpetas.append({"ruta": ruta, "cantidad": val(r, 5, "0")})
+
+    por_usuario = []
+    for r in range(15, len(filas)):
+        usuario = val(r, 0)
+        if usuario and usuario != "Sin datos":
+            por_usuario.append({"usuario": usuario, "cantidad": val(r, 1, "0")})
+
+    return {
+        "url": info_sheet["url"],
+        "total": val(4, 1, "0"),
+        "usuarios_activos": val(5, 1, "0"),
+        "ultimo_registro": val(6, 1, "Sin registros"),
+        "categorias": categorias,
+        "top_carpetas": top_carpetas,
+        "por_usuario": por_usuario,
+    }
 
 
 def registrar_en_bitacora(registros: list) -> str:
