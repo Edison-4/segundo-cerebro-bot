@@ -415,6 +415,48 @@ def registrar_en_bitacora(registros: list) -> str:
     return info_sheet["url"]
 
 
+def limpiar_registros_bitacora() -> int:
+    """Borra las filas de datos (A2:Z) en 'Registros' conservando encabezados y fórmulas."""
+    drive_service = obtener_servicio_drive()
+    carpeta_raiz_id = buscar_carpeta_id(drive_service, CARPETA_RAIZ)
+    if not carpeta_raiz_id:
+        return 0
+
+    nombre_seguro = NOMBRE_BITACORA.replace("\\", "\\\\").replace("'", "\\'")
+    query = (
+        f"mimeType='application/vnd.google-apps.spreadsheet' "
+        f"and name='{nombre_seguro}' and '{carpeta_raiz_id}' in parents and trashed=false"
+    )
+    res = (
+        drive_service.files()
+        .list(q=query, spaces="drive", fields="files(id)")
+        .execute()
+    )
+    archivos = res.get("files", [])
+    if not archivos:
+        return 0
+
+    sheet_id = archivos[0]["id"]
+    sheets_service = obtener_servicio_sheets()
+    asegurar_estructura_bitacora(sheets_service, sheet_id)
+
+    existentes = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=sheet_id, range=f"'{HOJA_REGISTROS}'!A2:A")
+        .execute()
+    )
+    total_filas = len(existentes.get("values", []))
+
+    sheets_service.spreadsheets().values().clear(
+        spreadsheetId=sheet_id,
+        range=f"'{HOJA_REGISTROS}'!A2:Z",
+        body={},
+    ).execute()
+
+    return total_filas
+
+
 def listar_subcarpetas(categoria: str) -> list:
     service = obtener_servicio_drive()
     carpeta_raiz_id = buscar_carpeta_id(service, CARPETA_RAIZ)
