@@ -123,7 +123,6 @@ def buscar_en_drive(consulta: str, limite: int = 10) -> list:
             q=query,
             spaces="drive",
             pageSize=30,
-            orderBy="createdTime desc",
             fields="files(id, name, webViewLink, parents, createdTime)",
         )
         .execute()
