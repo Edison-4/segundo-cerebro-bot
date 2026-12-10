@@ -32,6 +32,7 @@ from drive_service import (
     obtener_o_crear_bitacora,
     obtener_resumen_bitacora,
     registrar_en_bitacora,
+    limpiar_registros_bitacora,
 )
 
 TOKEN = os.environ.get("BOT_TOKEN")
@@ -322,7 +323,7 @@ def obtener_pendiente_subcarpeta(user_id: int, eliminar: bool = True) -> dict:
 def texto_menu_inicio(user_id: int) -> str:
     ayuda_admin = (
         "\n• <code>/usuarios</code> — Ver o revocar accesos"
-        "\n• <code>/limpiar</code> — Eliminar archivos, subcarpetas o logs"
+        "\n• <code>/limpiar</code> — Eliminar archivos, subcarpetas, bitácora o logs"
         if es_admin(user_id)
         else ""
     )
@@ -520,7 +521,8 @@ def construir_vista_limpiar():
     texto = (
         "🧹 <b>Panel de Limpieza y Mantenimiento</b>\n\n"
         "• <b>Gestionar subcarpetas y archivos:</b> Explora una categoría para borrar archivos individualmente o eliminar subcarpetas completas.\n"
-        "• <b>Vaciar carpetas:</b> Envía todos los archivos de una categoría a la Papelera de Drive (recuperables por 30 días)."
+        "• <b>Vaciar carpetas:</b> Envía todos los archivos de una categoría a la Papelera de Drive (recuperables por 30 días).\n"
+        "• <b>Limpiar Bitácora:</b> Borra las filas de <code>Registros</code> en Google Sheets conservando encabezados y fórmulas."
     )
     markup = InlineKeyboardMarkup()
     markup.row(
@@ -540,7 +542,8 @@ def construir_vista_limpiar():
         InlineKeyboardButton("💥 Vaciar TODAS las carpetas", callback_data="clean_ask|TODAS")
     )
     markup.row(
-        InlineKeyboardButton("🧹 Limpiar error.log", callback_data="clean_log_ask")
+        InlineKeyboardButton("📑 Limpiar Bitácora", callback_data="clean_sheets_ask"),
+        InlineKeyboardButton("🧹 Limpiar error.log", callback_data="clean_log_ask"),
     )
     markup.row(
         InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
@@ -1715,6 +1718,77 @@ def handle_callback(call):
         except Exception as e:
             bot.edit_message_text(
                 f"❌ Error durante la limpieza:\n<code>{esc(e)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        return
+
+    if call.data == "clean_sheets_ask":
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        responder_callback(call.id)
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton(
+                "⚠️ Sí, vaciar registros de Sheets", callback_data="clean_sheets_ok"
+            )
+        )
+        markup.row(InlineKeyboardButton("🔙 Volver", callback_data="nav_limpiar"))
+
+        bot.edit_message_text(
+            "⚠️ <b>Vaciar registros de Google Sheets</b>\n\n"
+            "Se borrarán todas las filas de datos de la pestaña <code>Registros</code> "
+            "en <b>Bitácora Segundo Cerebro</b>.\n"
+            "<i>• Los encabezados y las fórmulas de <code>Resumen</code> se conservarán.\n"
+            "• Los archivos guardados en Google Drive NO se eliminarán.</i>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data == "clean_sheets_ok":
+        if not es_admin(call.from_user.id):
+            responder_callback(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        responder_callback(call.id, "⏳ Limpiando Google Sheets...")
+        bot.edit_message_text(
+            "⏳ Borrando registros en Google Sheets...",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton("📈 Ver Resumen", callback_data="nav_resumen"),
+            InlineKeyboardButton("🧹 Volver a Limpiar", callback_data="nav_limpiar"),
+        )
+        markup.row(InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"))
+
+        try:
+            borrados = limpiar_registros_bitacora()
+            bot.edit_message_text(
+                f"✅ <b>Bitácora de Google Sheets limpiada</b>\n\n"
+                f"Se eliminaron <b>{borrados}</b> fila(s) de la pestaña <code>Registros</code>.\n"
+                "<i>Los encabezados y las fórmulas de <code>Resumen</code> permanecen activos.</i>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ Error al limpiar Google Sheets:\n<code>{esc(e)}</code>",
                 chat_id=call.message.chat.id,
                 message_id=call.message.message_id,
                 parse_mode="HTML",
