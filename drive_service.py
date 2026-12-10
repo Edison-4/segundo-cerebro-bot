@@ -264,3 +264,76 @@ def obtener_estadisticas_drive() -> dict:
             break
 
     return stats
+
+
+def enviar_a_papelera_drive(file_id: str) -> str:
+    service = obtener_servicio_drive()
+    actualizado = (
+        service.files()
+        .update(fileId=file_id, body={"trashed": True}, fields="id, name")
+        .execute()
+    )
+    return actualizado.get("name", "Archivo")
+
+
+def vaciar_carpeta_drive(categoria: str = "TODAS") -> int:
+    service = obtener_servicio_drive()
+    carpeta_raiz_id = buscar_carpeta_id(service, CARPETA_RAIZ)
+    if not carpeta_raiz_id:
+        return 0
+
+    ids_objetivo = []
+    if categoria == "TODAS":
+        subcarpetas_res = (
+            service.files()
+            .list(
+                q=(
+                    f"mimeType='application/vnd.google-apps.folder' "
+                    f"and '{carpeta_raiz_id}' in parents and trashed=false"
+                ),
+                spaces="drive",
+                fields="files(id)",
+            )
+            .execute()
+        )
+        ids_objetivo = [carpeta_raiz_id] + [
+            c["id"] for c in subcarpetas_res.get("files", [])
+        ]
+    else:
+        sub_id = buscar_carpeta_id(service, categoria, parent_id=carpeta_raiz_id)
+        if not sub_id:
+            return 0
+        ids_objetivo = [sub_id]
+
+    condicion_padres = " or ".join(f"'{cid}' in parents" for cid in ids_objetivo)
+    query = (
+        f"({condicion_padres}) "
+        f"and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+    )
+
+    eliminados = 0
+    page_token = None
+    while True:
+        res = (
+            service.files()
+            .list(
+                q=query,
+                spaces="drive",
+                pageSize=100,
+                pageToken=page_token,
+                fields="nextPageToken, files(id)",
+            )
+            .execute()
+        )
+        archivos = res.get("files", [])
+        for item in archivos:
+            service.files().update(
+                fileId=item["id"], body={"trashed": True}
+            ).execute()
+            eliminados += 1
+
+        page_token = res.get("nextPageToken")
+        if not page_token:
+            break
+
+    return eliminados
