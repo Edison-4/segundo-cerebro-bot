@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import hmac
 import html
@@ -6,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from datetime import datetime
 import telebot
 from telebot import apihelper
@@ -23,6 +25,8 @@ from drive_service import (
     obtener_estadisticas_drive,
     enviar_a_papelera_drive,
     vaciar_carpeta_drive,
+    listar_subcarpetas,
+    obtener_ruta_carpeta_por_id,
 )
 
 TOKEN = os.environ.get("BOT_TOKEN")
@@ -36,6 +40,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AUTH_FILE = os.path.join(BASE_DIR, "authorized_users.json")
 WSGI_PATH = "/var/www/gregory4_pythonanywhere_com_wsgi.py"
 ERROR_LOG_PATH = "/var/log/gregory4.pythonanywhere.com.error.log"
+MEDIA_GROUPS_FILE = "/tmp/segundo_cerebro_media_groups.json"
+PENDING_SUB_FILE = "/tmp/segundo_cerebro_pending_sub.json"
 
 PROMPT_BUSQUEDA = (
     "🔎 Escribe la palabra clave o #etiqueta que deseas buscar en Google Drive "
@@ -113,6 +119,192 @@ def formatear_tags(etiquetas: list, prefijo_salto: bool = True) -> str:
     return f"\nEtiquetas: {unidas}" if prefijo_salto else unidas
 
 
+def limpiar_nombre_carpeta(nombre: str) -> str:
+    limpio = re.sub(r'[\\/:*?"<>|\r\n]+', " ", nombre or "").strip()
+    return limpio[:50]
+
+
+def extraer_item_desde_mensaje(msg, indice: int = 1) -> dict:
+    fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    sufijo = f"_{indice}" if indice > 1 else ""
+
+    if msg.document:
+        return {
+            "kind": "file",
+            "file_id": msg.document.file_id,
+            "nombre": msg.document.file_name or f"documento_{fecha_str}{sufijo}",
+            "mime_type": msg.document.mime_type or "application/octet-stream",
+            "etiquetas": extraer_etiquetas(msg.caption),
+        }
+    if msg.photo:
+        foto = msg.photo[-1]
+        return {
+            "kind": "file",
+            "file_id": foto.file_id,
+            "nombre": f"imagen_{fecha_str}{sufijo}.jpg",
+            "mime_type": "image/jpeg",
+            "etiquetas": extraer_etiquetas(msg.caption),
+        }
+    if msg.video or msg.video_note:
+        media_obj = msg.video or msg.video_note
+        return {
+            "kind": "file",
+            "file_id": media_obj.file_id,
+            "nombre": getattr(media_obj, "file_name", None)
+            or f"video_{fecha_str}{sufijo}.mp4",
+            "mime_type": getattr(media_obj, "mime_type", None) or "video/mp4",
+            "etiquetas": extraer_etiquetas(msg.caption),
+        }
+    if msg.audio or msg.voice:
+        media_obj = msg.audio or msg.voice
+        if msg.audio:
+            nombre = msg.audio.file_name or f"audio_{fecha_str}{sufijo}.mp3"
+            mime_type = msg.audio.mime_type or "audio/mpeg"
+        else:
+            nombre = f"nota_voz_{fecha_str}{sufijo}.ogg"
+            mime_type = msg.voice.mime_type or "audio/ogg"
+        return {
+            "kind": "file",
+            "file_id": media_obj.file_id,
+            "nombre": nombre,
+            "mime_type": mime_type,
+            "etiquetas": extraer_etiquetas(msg.caption),
+        }
+
+    texto = (msg.text or "").strip()
+    es_enlace = bool(re.search(r"https?://\S+", texto))
+    tipo = "Enlace" if es_enlace else "Nota"
+    return {
+        "kind": "text",
+        "texto": texto,
+        "tipo": tipo,
+        "nombre": f"{tipo.lower()}_{fecha_str}.txt",
+        "mime_type": "text/plain",
+        "etiquetas": extraer_etiquetas(texto),
+    }
+
+
+def registrar_item_album(group_id: str, chat_id: int, msg) -> dict:
+    """Guarda de forma atómica cada archivo de un álbum en /tmp usando bloqueo fcntl."""
+    os.makedirs(os.path.dirname(MEDIA_GROUPS_FILE), exist_ok=True)
+    ahora = time.time()
+
+    with open(MEDIA_GROUPS_FILE, "a+", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        f.seek(0)
+        contenido = f.read().strip()
+        try:
+            datos = json.loads(contenido) if contenido else {}
+        except json.JSONDecodeError:
+            datos = {}
+
+        # Depura grupos antiguos (> 24 horas)
+        datos = {
+            gid: info
+            for gid, info in datos.items()
+            if ahora - info.get("updated_at", ahora) < 86400
+        }
+
+        grupo = datos.get(group_id)
+        if not grupo:
+            item = extraer_item_desde_mensaje(msg, indice=1)
+            grupo = {
+                "chat_id": chat_id,
+                "prompt_msg_id": None,
+                "items": [item],
+                "etiquetas": list(item.get("etiquetas", [])),
+                "updated_at": ahora,
+            }
+            es_primero = True
+        else:
+            indice = len(grupo["items"]) + 1
+            item = extraer_item_desde_mensaje(msg, indice=indice)
+            grupo["items"].append(item)
+            for tag in item.get("etiquetas", []):
+                if tag not in grupo["etiquetas"]:
+                    grupo["etiquetas"].append(tag)
+            grupo["updated_at"] = ahora
+            es_primero = False
+
+        datos[group_id] = grupo
+        f.seek(0)
+        f.truncate()
+        json.dump(datos, f, ensure_ascii=False)
+        f.flush()
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+    return {"es_primero": es_primero, "grupo": grupo}
+
+
+def asignar_prompt_album(group_id: str, prompt_msg_id: int) -> dict:
+    if not os.path.exists(MEDIA_GROUPS_FILE):
+        return {}
+    with open(MEDIA_GROUPS_FILE, "r+", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        contenido = f.read().strip()
+        datos = json.loads(contenido) if contenido else {}
+        grupo = datos.get(group_id, {})
+        if grupo:
+            grupo["prompt_msg_id"] = prompt_msg_id
+            datos[group_id] = grupo
+            f.seek(0)
+            f.truncate()
+            json.dump(datos, f, ensure_ascii=False)
+            f.flush()
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return grupo
+
+
+def obtener_album(group_id: str, eliminar: bool = False) -> dict:
+    if not os.path.exists(MEDIA_GROUPS_FILE):
+        return {}
+    with open(MEDIA_GROUPS_FILE, "r+", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        contenido = f.read().strip()
+        datos = json.loads(contenido) if contenido else {}
+        grupo = datos.pop(group_id, {}) if eliminar else datos.get(group_id, {})
+        if eliminar:
+            f.seek(0)
+            f.truncate()
+            json.dump(datos, f, ensure_ascii=False)
+            f.flush()
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return grupo
+
+
+def guardar_pendiente_subcarpeta(user_id: int, payload: dict) -> None:
+    with open(PENDING_SUB_FILE, "a+", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        f.seek(0)
+        contenido = f.read().strip()
+        datos = json.loads(contenido) if contenido else {}
+        datos[str(user_id)] = payload
+        f.seek(0)
+        f.truncate()
+        json.dump(datos, f, ensure_ascii=False)
+        f.flush()
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def obtener_pendiente_subcarpeta(user_id: int, eliminar: bool = True) -> dict:
+    if not os.path.exists(PENDING_SUB_FILE):
+        return {}
+    with open(PENDING_SUB_FILE, "r+", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        contenido = f.read().strip()
+        datos = json.loads(contenido) if contenido else {}
+        pendiente = (
+            datos.pop(str(user_id), {}) if eliminar else datos.get(str(user_id), {})
+        )
+        if eliminar:
+            f.seek(0)
+            f.truncate()
+            json.dump(datos, f, ensure_ascii=False)
+            f.flush()
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return pendiente
+
+
 def texto_menu_inicio(user_id: int) -> str:
     ayuda_admin = (
         "\n• <code>/usuarios</code> — Ver o revocar accesos"
@@ -122,8 +314,8 @@ def texto_menu_inicio(user_id: int) -> str:
     )
     return (
         "🧠 <b>Segundo Cerebro conectado a Google Drive</b>\n\n"
-        "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), enlace o nota</b> "
-        "(puedes añadir <code>#etiquetas</code>) y elige en qué carpeta guardarlo.\n\n"
+        "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), álbum múltiple, enlace o nota</b> "
+        "(puedes añadir <code>#etiquetas</code>) y elige su carpeta o subcarpeta.\n\n"
         "<b>Accesos rápidos y comandos:</b>\n"
         "• <code>/buscar palabra o #etiqueta</code> — Buscar y descargar desde Drive\n"
         "• <code>/stats</code> — Ver resumen de archivos en Drive"
@@ -153,6 +345,36 @@ def teclado_categorias() -> InlineKeyboardMarkup:
         InlineKeyboardButton("🧾 Finanzas", callback_data="cat|Finanzas"),
         InlineKeyboardButton("💡 Ideas", callback_data="cat|Ideas"),
         InlineKeyboardButton("🔗 Recursos", callback_data="cat|Recursos"),
+        InlineKeyboardButton("🗑️ Descartar", callback_data="cancelar"),
+    )
+    return markup
+
+
+def teclado_subcarpetas(categoria: str) -> InlineKeyboardMarkup:
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        InlineKeyboardButton(
+            f"📥 Guardar aquí ({categoria})", callback_data=f"save_root|{categoria}"
+        )
+    )
+
+    try:
+        subcarpetas = listar_subcarpetas(categoria)
+    except Exception:
+        subcarpetas = []
+
+    botones_subs = [
+        InlineKeyboardButton(f"📁 {sub['name'][:24]}", callback_data=f"save_sub|{sub['id']}")
+        for sub in subcarpetas[:8]
+    ]
+    if botones_subs:
+        markup.add(*botones_subs)
+
+    markup.row(
+        InlineKeyboardButton("➕ Nueva subcarpeta", callback_data=f"new_sub|{categoria}")
+    )
+    markup.row(
+        InlineKeyboardButton("🔙 Categorías", callback_data="back_cat"),
         InlineKeyboardButton("🗑️ Descartar", callback_data="cancelar"),
     )
     return markup
@@ -235,7 +457,7 @@ def construir_vista_limpiar():
     texto = (
         "🧹 <b>Panel de Limpieza y Mantenimiento</b>\n\n"
         "Selecciona qué deseas limpiar:\n"
-        "• Los archivos de Drive se envían a la <b>Papelera</b> (recuperables por 30 días).\n"
+        "• Los archivos de Drive (incluyendo subcarpetas) se envían a la <b>Papelera</b> (recuperables por 30 días).\n"
         "• El registro de errores se vacía en el servidor."
     )
     markup = InlineKeyboardMarkup()
@@ -354,6 +576,179 @@ def ejecutar_busqueda(message, termino: str):
             parse_mode="HTML",
             reply_markup=nav_markup,
         )
+
+
+def ejecutar_guardado_items(
+    chat_id: int,
+    status_msg_id: int,
+    user,
+    items: list,
+    categoria: str,
+    etiquetas_globales: list,
+    subcarpeta: str = None,
+    folder_id: str = None,
+):
+    if folder_id:
+        try:
+            ruta_destino = obtener_ruta_carpeta_por_id(folder_id)
+        except Exception:
+            ruta_destino = categoria
+    elif subcarpeta:
+        ruta_destino = f"{categoria} / {subcarpeta}"
+    else:
+        ruta_destino = categoria
+
+    total = len(items)
+    etiqueta_progreso = f"{total} archivo(s) en " if total > 1 else ""
+    bot.edit_message_text(
+        f"⏳ Subiendo {etiqueta_progreso}<b>Segundo Cerebro Bot / {esc(ruta_destino)}</b>...",
+        chat_id=chat_id,
+        message_id=status_msg_id,
+        parse_mode="HTML",
+    )
+
+    autor_nombre = user.first_name or user.username or "Usuario"
+    subidos = []
+
+    try:
+        for item in items:
+            tags_item = list(etiquetas_globales)
+            for t in item.get("etiquetas", []):
+                if t not in tags_item:
+                    tags_item.append(t)
+
+            if item["kind"] == "file":
+                file_info = bot.get_file(item["file_id"])
+                contenido = bot.download_file(file_info.file_path)
+            else:
+                cuerpo = (
+                    f"Tipo: {item['tipo']}\n"
+                    f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    f"Etiquetas: {' '.join(tags_item) if tags_item else 'Sin etiquetas'}\n\n"
+                    f"{item['texto']}\n"
+                )
+                contenido = cuerpo.encode("utf-8")
+
+            archivo_drive = subir_archivo_memoria(
+                contenido,
+                item["nombre"],
+                item["mime_type"],
+                categoria,
+                tags_item,
+                user_id=user.id,
+                user_name=autor_nombre,
+                subcarpeta=subcarpeta,
+                folder_id=folder_id,
+            )
+            subidos.append(
+                {
+                    "name": archivo_drive.get("name", item["nombre"]),
+                    "link": archivo_drive.get("webViewLink", ""),
+                }
+            )
+
+        tags_texto = formatear_tags(etiquetas_globales, prefijo_salto=False)
+        markup_exito = InlineKeyboardMarkup()
+        markup_exito.row(
+            InlineKeyboardButton("📊 Estadísticas", callback_data="nav_stats"),
+            InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        )
+
+        if len(subidos) == 1:
+            unico = subidos[0]
+            texto_final = (
+                f"✅ <b>Guardado en Google Drive</b>\n\n"
+                f"📁 Carpeta: <code>Segundo Cerebro Bot / {esc(ruta_destino)}</code>\n"
+                f"📄 Archivo: <code>{esc(unico['name'])}</code>\n"
+                f"🏷️ Etiquetas: {tags_texto}\n"
+                f'🔗 <a href="{unico["link"]}">Abrir en Google Drive</a>'
+            )
+        else:
+            lineas_archivos = [
+                f'• <a href="{a["link"]}">{esc(a["name"])}</a>'
+                for a in subidos[:15]
+            ]
+            if len(subidos) > 15:
+                lineas_archivos.append(f"<i>... y {len(subidos) - 15} archivo(s) más.</i>")
+            texto_final = (
+                f"✅ <b>Álbum guardado en Google Drive ({len(subidos)} archivos)</b>\n\n"
+                f"📁 Carpeta: <code>Segundo Cerebro Bot / {esc(ruta_destino)}</code>\n"
+                f"🏷️ Etiquetas: {tags_texto}\n\n"
+                + "\n".join(lineas_archivos)
+            )
+
+        bot.edit_message_text(
+            texto_final,
+            chat_id=chat_id,
+            message_id=status_msg_id,
+            parse_mode="HTML",
+            reply_markup=markup_exito,
+            disable_web_page_preview=True,
+        )
+
+    except Exception as e:
+        bot.edit_message_text(
+            f"❌ Error al subir a Google Drive:\n<code>{esc(e)}</code>",
+            chat_id=chat_id,
+            message_id=status_msg_id,
+            parse_mode="HTML",
+        )
+
+
+def procesar_recepcion_media(message, descripcion_singular: str):
+    if message.media_group_id:
+        gid = str(message.media_group_id)
+        reg = registrar_item_album(gid, message.chat.id, message)
+        grupo = reg["grupo"]
+        total = len(grupo["items"])
+        info_tags = formatear_tags(grupo.get("etiquetas", []))
+        texto_lote = (
+            f"📦 <b>Álbum recibido ({total} archivo{'s' if total > 1 else ''})</b>{info_tags}\n"
+            "¿En qué carpeta de Drive los guardamos?"
+        )
+
+        if reg["es_primero"]:
+            enviado = bot.reply_to(
+                message,
+                texto_lote,
+                parse_mode="HTML",
+                reply_markup=teclado_categorias(),
+            )
+            grupo_actual = asignar_prompt_album(gid, enviado.message_id)
+            total_actual = len(grupo_actual.get("items", []))
+            if total_actual > 1:
+                try:
+                    info_tags_act = formatear_tags(grupo_actual.get("etiquetas", []))
+                    bot.edit_message_text(
+                        f"📦 <b>Álbum recibido ({total_actual} archivos)</b>{info_tags_act}\n"
+                        "¿En qué carpeta de Drive los guardamos?",
+                        chat_id=message.chat.id,
+                        message_id=enviado.message_id,
+                        parse_mode="HTML",
+                        reply_markup=teclado_categorias(),
+                    )
+                except Exception:
+                    pass
+        elif grupo.get("prompt_msg_id"):
+            try:
+                bot.edit_message_text(
+                    texto_lote,
+                    chat_id=message.chat.id,
+                    message_id=grupo["prompt_msg_id"],
+                    parse_mode="HTML",
+                    reply_markup=teclado_categorias(),
+                )
+            except Exception:
+                pass
+        return
+
+    info_tags = formatear_tags(extraer_etiquetas(message.caption))
+    bot.reply_to(
+        message,
+        f"{descripcion_singular}{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
+        parse_mode="HTML",
+        reply_markup=teclado_categorias(),
+    )
 
 
 @bot.message_handler(commands=["mi_id"])
@@ -517,12 +912,8 @@ def handle_document(message):
         )
         return
 
-    info_tags = formatear_tags(extraer_etiquetas(message.caption))
-    bot.reply_to(
-        message,
-        f"📄 Documento recibido: <code>{esc(doc.file_name)}</code>{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
-        parse_mode="HTML",
-        reply_markup=teclado_categorias(),
+    procesar_recepcion_media(
+        message, f"📄 Documento recibido: <code>{esc(doc.file_name)}</code>"
     )
 
 
@@ -536,13 +927,7 @@ def handle_photo(message):
         )
         return
 
-    info_tags = formatear_tags(extraer_etiquetas(message.caption))
-    bot.reply_to(
-        message,
-        f"🖼️ Imagen recibida{info_tags}\n¿En qué carpeta de Drive la guardamos?",
-        parse_mode="HTML",
-        reply_markup=teclado_categorias(),
-    )
+    procesar_recepcion_media(message, "🖼️ Imagen recibida")
 
 
 @bot.message_handler(content_types=["video", "video_note"])
@@ -562,13 +947,7 @@ def handle_video(message):
         )
         return
 
-    info_tags = formatear_tags(extraer_etiquetas(message.caption))
-    bot.reply_to(
-        message,
-        f"🎬 Video recibido{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
-        parse_mode="HTML",
-        reply_markup=teclado_categorias(),
-    )
+    procesar_recepcion_media(message, "🎬 Video recibido")
 
 
 @bot.message_handler(content_types=["audio", "voice"])
@@ -588,14 +967,8 @@ def handle_audio(message):
         )
         return
 
-    info_tags = formatear_tags(extraer_etiquetas(message.caption))
     icono = "🎵 Audio" if message.audio else "🎙️ Nota de voz"
-    bot.reply_to(
-        message,
-        f"{icono} recibido{info_tags}\n¿En qué carpeta de Drive lo guardamos?",
-        parse_mode="HTML",
-        reply_markup=teclado_categorias(),
-    )
+    procesar_recepcion_media(message, f"{icono} recibido")
 
 
 @bot.message_handler(content_types=["text"])
@@ -609,10 +982,12 @@ def handle_text(message):
         return
 
     texto = (message.text or "").strip()
+    texto_respuesta_bot = (
+        message.reply_to_message.text if message.reply_to_message else ""
+    ) or ""
 
-    if message.reply_to_message and "deseas buscar en Google Drive" in (
-        message.reply_to_message.text or ""
-    ):
+    # 1. Respuesta al aviso de búsqueda interactiva
+    if message.reply_to_message and "deseas buscar en Google Drive" in texto_respuesta_bot:
         if texto.lower() == "cancelar":
             bot.reply_to(
                 message,
@@ -623,6 +998,69 @@ def handle_text(message):
         ejecutar_busqueda(message, texto)
         return
 
+    # 2. Respuesta al aviso de creación de nueva subcarpeta
+    if (
+        message.reply_to_message
+        and "Escribe el nombre de la nueva subcarpeta" in texto_respuesta_bot
+    ):
+        pendiente = obtener_pendiente_subcarpeta(message.from_user.id, eliminar=True)
+        if not pendiente:
+            bot.reply_to(
+                message,
+                "⚠️ La solicitud anterior expiró. Reenvía el archivo nuevamente.",
+            )
+            return
+
+        if texto.lower() == "cancelar":
+            bot.reply_to(
+                message,
+                "❌ Creación de subcarpeta cancelada.",
+                reply_markup=teclado_menu_inicio(message.from_user.id),
+            )
+            return
+
+        nombre_sub = limpiar_nombre_carpeta(texto)
+        if not nombre_sub:
+            bot.reply_to(
+                message,
+                "⚠️ Nombre de carpeta no válido. Reenvía el archivo e inténtalo de nuevo.",
+            )
+            return
+
+        espera = bot.reply_to(
+            message,
+            f"⏳ Preparando subcarpeta <b>{esc(pendiente['categoria'])} / {esc(nombre_sub)}</b>...",
+            parse_mode="HTML",
+        )
+
+        if pendiente.get("media_group_id"):
+            grupo = obtener_album(pendiente["media_group_id"], eliminar=True)
+            items = grupo.get("items", [])
+            tags = grupo.get("etiquetas", [])
+        else:
+            items = pendiente.get("items", [])
+            tags = pendiente.get("etiquetas", [])
+
+        if not items:
+            bot.edit_message_text(
+                "⚠️ No se encontraron elementos pendientes para guardar.",
+                chat_id=message.chat.id,
+                message_id=espera.message_id,
+            )
+            return
+
+        ejecutar_guardado_items(
+            message.chat.id,
+            espera.message_id,
+            message.from_user,
+            items,
+            pendiente["categoria"],
+            tags,
+            subcarpeta=nombre_sub,
+        )
+        return
+
+    # 3. Nota o enlace normal
     es_enlace = bool(re.search(r"https?://\S+", texto))
     tipo = "Enlace" if es_enlace else "Nota"
     icono = "🔗" if es_enlace else "📝"
@@ -729,7 +1167,7 @@ def handle_callback(call):
         etiqueta = (
             "TODAS las carpetas de Segundo Cerebro Bot"
             if objetivo == "TODAS"
-            else f"la carpeta {objetivo}"
+            else f"la carpeta {objetivo} (y sus subcarpetas)"
         )
         bot.answer_callback_query(call.id)
 
@@ -998,7 +1436,11 @@ def handle_callback(call):
 
     bot.answer_callback_query(call.id)
 
+    orig = call.message.reply_to_message
+
     if call.data == "cancelar":
+        if orig and orig.media_group_id:
+            obtener_album(str(orig.media_group_id), eliminar=True)
         bot.edit_message_text(
             "❌ Elemento descartado.",
             chat_id=call.message.chat.id,
@@ -1006,7 +1448,6 @@ def handle_callback(call):
         )
         return
 
-    orig = call.message.reply_to_message
     if not orig:
         bot.edit_message_text(
             "⚠️ No se encontró el mensaje original. Reenvíalo nuevamente.",
@@ -1015,111 +1456,105 @@ def handle_callback(call):
         )
         return
 
-    categoria = call.data.split("|", 1)[1]
-    bot.edit_message_text(
-        f"⏳ Subiendo a <b>Segundo Cerebro Bot / {esc(categoria)}</b>...",
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        parse_mode="HTML",
-    )
+    # --- Flujo de Subcarpetas Dinámicas ---
+    if call.data == "back_cat":
+        encabezado = "📦 <b>Álbum recibido</b>" if orig.media_group_id else "📁 <b>Selecciona la carpeta principal</b>"
+        bot.edit_message_text(
+            f"{encabezado}\n¿En qué carpeta de Drive lo guardamos?",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=teclado_categorias(),
+        )
+        return
 
-    try:
-        if orig.document:
-            nombre = orig.document.file_name or f"documento_{orig.message_id}"
-            mime_type = orig.document.mime_type or "application/octet-stream"
-            file_info = bot.get_file(orig.document.file_id)
-            contenido = bot.download_file(file_info.file_path)
-            etiquetas = extraer_etiquetas(orig.caption)
+    if call.data.startswith("cat|"):
+        categoria = call.data.split("|", 1)[1]
+        bot.edit_message_text(
+            f"📂 Carpeta seleccionada: <b>{esc(categoria)}</b>\n"
+            "Elige guardarlo directamente aquí o dentro de una subcarpeta:",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=teclado_subcarpetas(categoria),
+        )
+        return
 
-        elif orig.photo:
-            foto = orig.photo[-1]
-            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-            nombre = f"imagen_{fecha_str}.jpg"
-            mime_type = "image/jpeg"
-            file_info = bot.get_file(foto.file_id)
-            contenido = bot.download_file(file_info.file_path)
-            etiquetas = extraer_etiquetas(orig.caption)
-
-        elif orig.video or orig.video_note:
-            media_obj = orig.video or orig.video_note
-            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-            nombre = getattr(media_obj, "file_name", None) or f"video_{fecha_str}.mp4"
-            mime_type = getattr(media_obj, "mime_type", None) or "video/mp4"
-            file_info = bot.get_file(media_obj.file_id)
-            contenido = bot.download_file(file_info.file_path)
-            etiquetas = extraer_etiquetas(orig.caption)
-
-        elif orig.audio or orig.voice:
-            media_obj = orig.audio or orig.voice
-            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-            if orig.audio:
-                nombre = orig.audio.file_name or f"audio_{fecha_str}.mp3"
-                mime_type = orig.audio.mime_type or "audio/mpeg"
-            else:
-                nombre = f"nota_voz_{fecha_str}.ogg"
-                mime_type = orig.voice.mime_type or "audio/ogg"
-            file_info = bot.get_file(media_obj.file_id)
-            contenido = bot.download_file(file_info.file_path)
-            etiquetas = extraer_etiquetas(orig.caption)
-
+    if call.data.startswith("new_sub|"):
+        categoria = call.data.split("|", 1)[1]
+        if orig.media_group_id:
+            gid = str(orig.media_group_id)
+            grupo = obtener_album(gid, eliminar=False)
+            payload = {
+                "categoria": categoria,
+                "media_group_id": gid,
+                "etiquetas": grupo.get("etiquetas", []),
+            }
         else:
-            texto = (orig.text or "").strip()
-            es_enlace = bool(re.search(r"https?://\S+", texto))
-            tipo = "Enlace" if es_enlace else "Nota"
-            fecha_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-            nombre = f"{tipo.lower()}_{fecha_str}.txt"
-            mime_type = "text/plain"
-            etiquetas = extraer_etiquetas(texto)
-            cuerpo = (
-                f"Tipo: {tipo}\n"
-                f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-                f"Etiquetas: {' '.join(etiquetas) if etiquetas else 'Sin etiquetas'}\n\n"
-                f"{texto}\n"
+            item_unico = extraer_item_desde_mensaje(orig, indice=1)
+            payload = {
+                "categoria": categoria,
+                "media_group_id": None,
+                "items": [item_unico],
+                "etiquetas": item_unico.get("etiquetas", []),
+            }
+
+        guardar_pendiente_subcarpeta(call.from_user.id, payload)
+        bot.edit_message_text(
+            f"📁 Creando subcarpeta dentro de <b>{esc(categoria)}</b>...",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+        )
+        bot.send_message(
+            call.message.chat.id,
+            f"📁 Escribe el nombre de la nueva subcarpeta dentro de <b>{esc(categoria)}</b> "
+            "(o escribe <b>cancelar</b>):",
+            parse_mode="HTML",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    if call.data.startswith("save_root|") or call.data.startswith("save_sub|"):
+        if orig.media_group_id:
+            grupo = obtener_album(str(orig.media_group_id), eliminar=True)
+            items = grupo.get("items", [])
+            tags = grupo.get("etiquetas", [])
+        else:
+            item_unico = extraer_item_desde_mensaje(orig, indice=1)
+            items = [item_unico]
+            tags = item_unico.get("etiquetas", [])
+
+        if not items:
+            bot.edit_message_text(
+                "⚠️ No se encontraron archivos en el lote. Reenvíalos nuevamente.",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
             )
-            contenido = cuerpo.encode("utf-8")
+            return
 
-        autor_nombre = (
-            call.from_user.first_name or call.from_user.username or "Usuario"
-        )
-        archivo_drive = subir_archivo_memoria(
-            contenido,
-            nombre,
-            mime_type,
-            categoria,
-            etiquetas,
-            user_id=call.from_user.id,
-            user_name=autor_nombre,
-        )
-        tags_texto = formatear_tags(etiquetas, prefijo_salto=False)
-        enlace_drive = archivo_drive.get("webViewLink", "")
-        nombre_final = esc(archivo_drive.get("name", nombre))
-
-        markup_exito = InlineKeyboardMarkup()
-        markup_exito.row(
-            InlineKeyboardButton("📊 Estadísticas", callback_data="nav_stats"),
-            InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
-        )
-
-        bot.edit_message_text(
-            f"✅ <b>Guardado en Google Drive</b>\n\n"
-            f"📁 Carpeta: <code>Segundo Cerebro Bot / {esc(categoria)}</code>\n"
-            f"📄 Archivo: <code>{nombre_final}</code>\n"
-            f"🏷️ Etiquetas: {tags_texto}\n"
-            f'🔗 <a href="{enlace_drive}">Abrir en Google Drive</a>',
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            parse_mode="HTML",
-            reply_markup=markup_exito,
-            disable_web_page_preview=True,
-        )
-
-    except Exception as e:
-        bot.edit_message_text(
-            f"❌ Error al subir a Google Drive:\n<code>{esc(e)}</code>",
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            parse_mode="HTML",
-        )
+        if call.data.startswith("save_root|"):
+            categoria = call.data.split("|", 1)[1]
+            ejecutar_guardado_items(
+                call.message.chat.id,
+                call.message.message_id,
+                call.from_user,
+                items,
+                categoria,
+                tags,
+            )
+        else:
+            folder_id = call.data.split("|", 1)[1]
+            ejecutar_guardado_items(
+                call.message.chat.id,
+                call.message.message_id,
+                call.from_user,
+                items,
+                "General",
+                tags,
+                folder_id=folder_id,
+            )
+        return
 
 
 @app.route(f"/{WEBHOOK_SECRET}", methods=["POST"])
