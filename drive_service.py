@@ -3,12 +3,13 @@ import os
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
+from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH = os.path.join(BASE_DIR, "token.json")
 CARPETA_RAIZ = "Segundo Cerebro Bot"
+MAX_TELEGRAM_UPLOAD_BYTES = 48 * 1024 * 1024  # Límite seguro bajo los 50 MB de Telegram
 
 
 def obtener_servicio_drive():
@@ -59,6 +60,8 @@ def subir_archivo_memoria(
     mime_type: str,
     categoria: str,
     etiquetas: list,
+    user_id: int = None,
+    user_name: str = "Usuario",
 ) -> dict:
     service = obtener_servicio_drive()
     carpeta_raiz_id = obtener_o_crear_carpeta(service, CARPETA_RAIZ)
@@ -75,6 +78,10 @@ def subir_archivo_memoria(
         "name": nombre_archivo,
         "parents": [subcarpeta_id],
         "description": descripcion,
+        "appProperties": {
+            "uploaded_by_id": str(user_id or ""),
+            "uploaded_by_name": (user_name or "Usuario").strip()[:100],
+        },
     }
 
     buffer = io.BytesIO(contenido_bytes)
@@ -88,7 +95,7 @@ def subir_archivo_memoria(
     return archivo
 
 
-def buscar_en_drive(consulta: str, limite: int = 10) -> list:
+def buscar_en_drive(consulta: str, limite: int = 8) -> list:
     service = obtener_servicio_drive()
     carpeta_raiz_id = buscar_carpeta_id(service, CARPETA_RAIZ)
     if not carpeta_raiz_id:
@@ -141,3 +148,119 @@ def buscar_en_drive(consulta: str, limite: int = 10) -> list:
                 break
 
     return encontrados
+
+
+def descargar_archivo_memoria(file_id: str) -> tuple:
+    service = obtener_servicio_drive()
+    meta = (
+        service.files()
+        .get(fileId=file_id, fields="id, name, mimeType, size")
+        .execute()
+    )
+
+    nombre = meta.get("name", "archivo_drive")
+    mime_type = meta.get("mimeType", "application/octet-stream")
+    tamano = int(meta.get("size", 0) or 0)
+
+    if mime_type.startswith("application/vnd.google-apps."):
+        raise ValueError(
+            "Es un documento nativo de Google Workspace; ábrelo desde su enlace web."
+        )
+
+    if tamano > MAX_TELEGRAM_UPLOAD_BYTES:
+        raise ValueError(
+            "El archivo supera los 48 MB permitidos para enviarlo por Telegram; ábrelo desde Drive."
+        )
+
+    request_media = service.files().get_media(fileId=file_id)
+    buffer = io.BytesIO()
+    downloader = MediaIoBaseDownload(buffer, request_media)
+
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+
+    buffer.seek(0)
+    return buffer.read(), nombre, mime_type
+
+
+def obtener_estadisticas_drive() -> dict:
+    service = obtener_servicio_drive()
+    carpeta_raiz_id = buscar_carpeta_id(service, CARPETA_RAIZ)
+
+    stats = {
+        "total_archivos": 0,
+        "total_bytes": 0,
+        "por_categoria": {
+            "Estudio": {"cantidad": 0, "bytes": 0},
+            "Finanzas": {"cantidad": 0, "bytes": 0},
+            "Ideas": {"cantidad": 0, "bytes": 0},
+            "Recursos": {"cantidad": 0, "bytes": 0},
+        },
+        "por_usuario": {},
+    }
+
+    if not carpeta_raiz_id:
+        return stats
+
+    subcarpetas_res = (
+        service.files()
+        .list(
+            q=(
+                f"mimeType='application/vnd.google-apps.folder' "
+                f"and '{carpeta_raiz_id}' in parents and trashed=false"
+            ),
+            spaces="drive",
+            fields="files(id, name)",
+        )
+        .execute()
+    )
+    mapa_carpetas = {
+        c["id"]: c["name"] for c in subcarpetas_res.get("files", [])
+    }
+    for nombre_cat in mapa_carpetas.values():
+        stats["por_categoria"].setdefault(nombre_cat, {"cantidad": 0, "bytes": 0})
+
+    ids_carpetas = [carpeta_raiz_id] + list(mapa_carpetas.keys())
+    condicion_padres = " or ".join(f"'{cid}' in parents" for cid in ids_carpetas)
+    query = (
+        f"({condicion_padres}) "
+        f"and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+    )
+
+    page_token = None
+    while True:
+        res = (
+            service.files()
+            .list(
+                q=query,
+                spaces="drive",
+                pageSize=100,
+                pageToken=page_token,
+                fields="nextPageToken, files(id, size, parents, appProperties)",
+            )
+            .execute()
+        )
+
+        for item in res.get("files", []):
+            tamano = int(item.get("size", 0) or 0)
+            stats["total_archivos"] += 1
+            stats["total_bytes"] += tamano
+
+            padres = item.get("parents", [])
+            categoria = next(
+                (mapa_carpetas[p] for p in padres if p in mapa_carpetas), "General"
+            )
+            stats["por_categoria"].setdefault(categoria, {"cantidad": 0, "bytes": 0})
+            stats["por_categoria"][categoria]["cantidad"] += 1
+            stats["por_categoria"][categoria]["bytes"] += tamano
+
+            props = item.get("appProperties") or {}
+            autor = props.get("uploaded_by_name") or "Anteriores / Sin registro"
+            stats["por_usuario"][autor] = stats["por_usuario"].get(autor, 0) + 1
+
+        page_token = res.get("nextPageToken")
+        if not page_token:
+            break
+
+    return stats
