@@ -59,6 +59,16 @@ def esc(texto) -> str:
     return html.escape(str(texto or ""))
 
 
+def responder_callback(
+    call_id: str, text: str = None, show_alert: bool = False
+) -> None:
+    """Responde al toque del botón ignorando timeouts si el servidor estaba en reposo."""
+    try:
+        bot.answer_callback_query(call_id, text=text, show_alert=show_alert)
+    except Exception:
+        pass
+
+
 def formatear_tamano(num_bytes: int) -> str:
     if num_bytes < 1024:
         return f"{num_bytes} B"
@@ -198,7 +208,6 @@ def registrar_item_album(group_id: str, chat_id: int, msg) -> dict:
         except json.JSONDecodeError:
             datos = {}
 
-        # Depura grupos antiguos (> 24 horas)
         datos = {
             gid: info
             for gid, info in datos.items()
@@ -669,7 +678,9 @@ def ejecutar_guardado_items(
                 for a in subidos[:15]
             ]
             if len(subidos) > 15:
-                lineas_archivos.append(f"<i>... y {len(subidos) - 15} archivo(s) más.</i>")
+                lineas_archivos.append(
+                    f"<i>... y {len(subidos) - 15} archivo(s) más.</i>"
+                )
             texto_final = (
                 f"✅ <b>Álbum guardado en Google Drive ({len(subidos)} archivos)</b>\n\n"
                 f"📁 Carpeta: <code>Segundo Cerebro Bot / {esc(ruta_destino)}</code>\n"
@@ -987,7 +998,10 @@ def handle_text(message):
     ) or ""
 
     # 1. Respuesta al aviso de búsqueda interactiva
-    if message.reply_to_message and "deseas buscar en Google Drive" in texto_respuesta_bot:
+    if (
+        message.reply_to_message
+        and "deseas buscar en Google Drive" in texto_respuesta_bot
+    ):
         if texto.lower() == "cancelar":
             bot.reply_to(
                 message,
@@ -1077,14 +1091,14 @@ def handle_callback(call):
     # --- Acciones exclusivas del Administrador ---
     if call.data.startswith("revocar|"):
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador puede revocar.", show_alert=True
             )
             return
 
         uid_a_revocar = call.data.split("|", 1)[1]
         eliminar_autorizado(uid_a_revocar)
-        bot.answer_callback_query(call.id, "✅ Acceso revocado.")
+        responder_callback(call.id, "✅ Acceso revocado.")
 
         texto, markup = construir_vista_usuarios()
         try:
@@ -1101,12 +1115,12 @@ def handle_callback(call):
 
     if call.data == "usr_actualizar":
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador.", show_alert=True
             )
             return
 
-        bot.answer_callback_query(call.id, "🔄 Lista actualizada.")
+        responder_callback(call.id, "🔄 Lista actualizada.")
         texto, markup = construir_vista_usuarios()
         try:
             bot.edit_message_text(
@@ -1122,12 +1136,12 @@ def handle_callback(call):
 
     if call.data == "nav_usuarios":
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador.", show_alert=True
             )
             return
 
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
         texto, markup = construir_vista_usuarios()
         bot.edit_message_text(
             texto,
@@ -1140,12 +1154,12 @@ def handle_callback(call):
 
     if call.data == "nav_limpiar":
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador.", show_alert=True
             )
             return
 
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
         texto, markup = construir_vista_limpiar()
         bot.edit_message_text(
             texto,
@@ -1158,7 +1172,7 @@ def handle_callback(call):
 
     if call.data.startswith("clean_ask|"):
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador.", show_alert=True
             )
             return
@@ -1169,7 +1183,7 @@ def handle_callback(call):
             if objetivo == "TODAS"
             else f"la carpeta {objetivo} (y sus subcarpetas)"
         )
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
 
         markup = InlineKeyboardMarkup()
         markup.row(
@@ -1192,13 +1206,13 @@ def handle_callback(call):
 
     if call.data.startswith("clean_ok|"):
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador.", show_alert=True
             )
             return
 
         objetivo = call.data.split("|", 1)[1]
-        bot.answer_callback_query(call.id, "⏳ Procesando limpieza...")
+        responder_callback(call.id, "⏳ Procesando limpieza...")
         bot.edit_message_text(
             "⏳ Enviando archivos a la papelera de Google Drive...",
             chat_id=call.message.chat.id,
@@ -1238,12 +1252,12 @@ def handle_callback(call):
 
     if call.data == "clean_log_ask":
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador.", show_alert=True
             )
             return
 
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
         markup = InlineKeyboardMarkup()
         markup.row(
             InlineKeyboardButton(
@@ -1264,12 +1278,12 @@ def handle_callback(call):
 
     if call.data == "clean_log_ok":
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador.", show_alert=True
             )
             return
 
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
         markup = InlineKeyboardMarkup()
         markup.row(
             InlineKeyboardButton("🧹 Volver a Limpiar", callback_data="nav_limpiar"),
@@ -1301,13 +1315,13 @@ def handle_callback(call):
 
     if call.data.startswith("del_ask|"):
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador puede eliminar.", show_alert=True
             )
             return
 
         file_id = call.data.split("|", 1)[1]
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
 
         markup = InlineKeyboardMarkup()
         markup.row(
@@ -1327,13 +1341,13 @@ def handle_callback(call):
 
     if call.data.startswith("del_ok|"):
         if not es_admin(call.from_user.id):
-            bot.answer_callback_query(
+            responder_callback(
                 call.id, "⛔ Solo el administrador puede eliminar.", show_alert=True
             )
             return
 
         file_id = call.data.split("|", 1)[1]
-        bot.answer_callback_query(call.id, "⏳ Enviando a papelera...")
+        responder_callback(call.id, "⏳ Enviando a papelera...")
         try:
             nombre_eliminado = enviar_a_papelera_drive(file_id)
             bot.edit_message_text(
@@ -1352,7 +1366,7 @@ def handle_callback(call):
         return
 
     if call.data == "del_cancel":
-        bot.answer_callback_query(call.id, "Eliminación cancelada.")
+        responder_callback(call.id, "Eliminación cancelada.")
         bot.edit_message_text(
             "✅ Eliminación cancelada.",
             chat_id=call.message.chat.id,
@@ -1362,13 +1376,13 @@ def handle_callback(call):
 
     # --- Acciones para usuarios autorizados ---
     if not esta_autorizado(call.from_user.id):
-        bot.answer_callback_query(
+        responder_callback(
             call.id, "⛔ Acceso no autorizado.", show_alert=True
         )
         return
 
     if call.data == "nav_inicio":
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
         bot.edit_message_text(
             texto_menu_inicio(call.from_user.id),
             chat_id=call.message.chat.id,
@@ -1379,7 +1393,7 @@ def handle_callback(call):
         return
 
     if call.data in ("nav_cerrar", "usr_cerrar", "stats_cerrar"):
-        bot.answer_callback_query(call.id, "Panel cerrado.")
+        responder_callback(call.id, "Panel cerrado.")
         bot.edit_message_text(
             "✅ Panel cerrado.",
             chat_id=call.message.chat.id,
@@ -1388,7 +1402,7 @@ def handle_callback(call):
         return
 
     if call.data == "nav_buscar":
-        bot.answer_callback_query(call.id)
+        responder_callback(call.id)
         bot.send_message(
             call.message.chat.id,
             PROMPT_BUSQUEDA,
@@ -1398,7 +1412,7 @@ def handle_callback(call):
         return
 
     if call.data in ("nav_stats", "stats_actualizar"):
-        bot.answer_callback_query(call.id, "🔄 Cargando estadísticas...")
+        responder_callback(call.id, "🔄 Cargando estadísticas...")
         try:
             texto, markup = construir_vista_stats()
             bot.edit_message_text(
@@ -1414,7 +1428,7 @@ def handle_callback(call):
 
     if call.data.startswith("dl|"):
         file_id = call.data.split("|", 1)[1]
-        bot.answer_callback_query(call.id, "⏳ Descargando desde Drive...")
+        responder_callback(call.id, "⏳ Descargando desde Drive...")
         try:
             bot.send_chat_action(call.message.chat.id, "upload_document")
             contenido, nombre, _ = descargar_archivo_memoria(file_id)
@@ -1434,7 +1448,7 @@ def handle_callback(call):
             )
         return
 
-    bot.answer_callback_query(call.id)
+    responder_callback(call.id)
 
     orig = call.message.reply_to_message
 
@@ -1458,7 +1472,11 @@ def handle_callback(call):
 
     # --- Flujo de Subcarpetas Dinámicas ---
     if call.data == "back_cat":
-        encabezado = "📦 <b>Álbum recibido</b>" if orig.media_group_id else "📁 <b>Selecciona la carpeta principal</b>"
+        encabezado = (
+            "📦 <b>Álbum recibido</b>"
+            if orig.media_group_id
+            else "📁 <b>Selecciona la carpeta principal</b>"
+        )
         bot.edit_message_text(
             f"{encabezado}\n¿En qué carpeta de Drive lo guardamos?",
             chat_id=call.message.chat.id,
