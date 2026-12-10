@@ -9,16 +9,25 @@ SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH = os.path.join(BASE_DIR, "token.json")
 CARPETA_RAIZ = "Segundo Cerebro Bot"
+NOMBRE_BITACORA = "Bitácora Segundo Cerebro"
 MAX_TELEGRAM_UPLOAD_BYTES = 48 * 1024 * 1024  # Límite seguro bajo los 50 MB de Telegram
 
 
-def obtener_servicio_drive():
+def obtener_credenciales():
     creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
         with open(TOKEN_PATH, "w", encoding="utf-8") as token_file:
             token_file.write(creds.to_json())
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
+    return creds
+
+
+def obtener_servicio_drive():
+    return build("drive", "v3", credentials=obtener_credenciales(), cache_discovery=False)
+
+
+def obtener_servicio_sheets():
+    return build("sheets", "v4", credentials=obtener_credenciales(), cache_discovery=False)
 
 
 def buscar_carpeta_id(service, nombre_carpeta: str, parent_id: str = None):
@@ -61,6 +70,101 @@ def obtener_o_crear_carpeta(service, nombre_carpeta: str, parent_id: str = None)
 
     carpeta = service.files().create(body=metadata, fields="id").execute()
     return carpeta["id"]
+
+
+def obtener_o_crear_bitacora() -> dict:
+    """Busca o crea la hoja de cálculo Bitácora Segundo Cerebro en la carpeta raíz."""
+    drive_service = obtener_servicio_drive()
+    carpeta_raiz_id = obtener_o_crear_carpeta(drive_service, CARPETA_RAIZ)
+
+    nombre_seguro = NOMBRE_BITACORA.replace("\\", "\\\\").replace("'", "\\'")
+    query = (
+        f"mimeType='application/vnd.google-apps.spreadsheet' "
+        f"and name='{nombre_seguro}' and '{carpeta_raiz_id}' in parents and trashed=false"
+    )
+    res = (
+        drive_service.files()
+        .list(q=query, spaces="drive", fields="files(id, name, webViewLink)")
+        .execute()
+    )
+    archivos = res.get("files", [])
+    if archivos:
+        hoja = archivos[0]
+        sheet_id = hoja["id"]
+        url = hoja.get(
+            "webViewLink", f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
+        )
+        return {"id": sheet_id, "url": url}
+
+    metadata = {
+        "name": NOMBRE_BITACORA,
+        "mimeType": "application/vnd.google-apps.spreadsheet",
+        "parents": [carpeta_raiz_id],
+    }
+    creada = (
+        drive_service.files()
+        .create(body=metadata, fields="id, webViewLink")
+        .execute()
+    )
+    sheet_id = creada["id"]
+    url = creada.get(
+        "webViewLink", f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
+    )
+
+    sheets_service = obtener_servicio_sheets()
+    encabezados = [
+        [
+            "Fecha y Hora",
+            "Usuario",
+            "ID Usuario",
+            "Carpeta / Ruta",
+            "Archivo / Tipo",
+            "Etiquetas",
+            "Enlace Drive",
+            "ID Drive",
+        ]
+    ]
+    sheets_service.spreadsheets().values().update(
+        spreadsheetId=sheet_id,
+        range="A1:H1",
+        valueInputOption="USER_ENTERED",
+        body={"values": encabezados},
+    ).execute()
+
+    return {"id": sheet_id, "url": url}
+
+
+def registrar_en_bitacora(registros: list) -> str:
+    """Añade una o varias filas al final de la primera pestaña de la bitácora."""
+    if not registros:
+        return ""
+
+    info_sheet = obtener_o_crear_bitacora()
+    sheets_service = obtener_servicio_sheets()
+
+    filas = [
+        [
+            r.get("fecha", ""),
+            r.get("usuario", ""),
+            str(r.get("user_id", "")),
+            r.get("ruta", ""),
+            r.get("archivo", ""),
+            r.get("etiquetas", ""),
+            r.get("enlace", ""),
+            r.get("file_id", ""),
+        ]
+        for r in registros
+    ]
+
+    sheets_service.spreadsheets().values().append(
+        spreadsheetId=info_sheet["id"],
+        range="A:H",
+        valueInputOption="USER_ENTERED",
+        insertDataOption="INSERT_ROWS",
+        body={"values": filas},
+    ).execute()
+
+    return info_sheet["url"]
 
 
 def listar_subcarpetas(categoria: str) -> list:
@@ -235,7 +339,8 @@ def buscar_en_drive(consulta: str, limite: int = 8) -> list:
     consulta_segura = consulta.replace("\\", "\\\\").replace("'", "\\'")
     query = (
         f"(name contains '{consulta_segura}' or fullText contains '{consulta_segura}') "
-        f"and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+        f"and mimeType != 'application/vnd.google-apps.folder' "
+        f"and mimeType != 'application/vnd.google-apps.spreadsheet' and trashed=false"
     )
 
     resultados = (
@@ -320,7 +425,8 @@ def obtener_estadisticas_drive() -> dict:
     condicion_padres = " or ".join(f"'{cid}' in parents" for cid in ids_carpetas)
     query = (
         f"({condicion_padres}) "
-        f"and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+        f"and mimeType != 'application/vnd.google-apps.folder' "
+        f"and mimeType != 'application/vnd.google-apps.spreadsheet' and trashed=false"
     )
 
     page_token = None
@@ -397,7 +503,8 @@ def vaciar_carpeta_drive(categoria: str = "TODAS") -> int:
     condicion_padres = " or ".join(f"'{cid}' in parents" for cid in ids_objetivo)
     query = (
         f"({condicion_padres}) "
-        f"and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+        f"and mimeType != 'application/vnd.google-apps.folder' "
+        f"and mimeType != 'application/vnd.google-apps.spreadsheet' and trashed=false"
     )
 
     eliminados = 0
