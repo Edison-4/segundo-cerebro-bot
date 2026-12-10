@@ -29,6 +29,8 @@ from drive_service import (
     listar_archivos_en_carpeta,
     obtener_ruta_carpeta_por_id,
     obtener_id_categoria,
+    obtener_o_crear_bitacora,
+    registrar_en_bitacora,
 )
 
 TOKEN = os.environ.get("BOT_TOKEN")
@@ -324,11 +326,12 @@ def texto_menu_inicio(user_id: int) -> str:
         else ""
     )
     return (
-        "🧠 <b>Segundo Cerebro conectado a Google Drive</b>\n\n"
+        "🧠 <b>Segundo Cerebro conectado a Google Drive y Sheets</b>\n\n"
         "Reenvíame cualquier <b>PDF, documento, imagen, video, audio (.mp3), álbum múltiple, enlace o nota</b> "
         "(puedes añadir <code>#etiquetas</code>) y elige su carpeta o subcarpeta.\n\n"
         "<b>Accesos rápidos y comandos:</b>\n"
         "• <code>/buscar palabra o #etiqueta</code> — Buscar y descargar desde Drive\n"
+        "• <code>/bitacora</code> — Abrir registro en Google Sheets\n"
         "• <code>/stats</code> — Ver resumen de archivos en Drive"
         f"{ayuda_admin}"
     )
@@ -339,6 +342,9 @@ def teclado_menu_inicio(user_id: int) -> InlineKeyboardMarkup:
     markup.row(
         InlineKeyboardButton("🔎 Buscar en Drive", callback_data="nav_buscar"),
         InlineKeyboardButton("📊 Estadísticas", callback_data="nav_stats"),
+    )
+    markup.row(
+        InlineKeyboardButton("📑 Bitácora Sheets", callback_data="nav_bitacora")
     )
     if es_admin(user_id):
         markup.row(
@@ -509,7 +515,9 @@ def construir_vista_explorador_folder(folder_id: str, es_subcarpeta: bool = True
     if not archivos:
         lineas.append("📭 <i>Esta carpeta no tiene archivos visibles.</i>")
     else:
-        lineas.append("<i>Toca 🗑️ junto a un archivo para enviarlo individualmente a la papelera:</i>\n")
+        lineas.append(
+            "<i>Toca 🗑️ junto a un archivo para enviarlo individualmente a la papelera:</i>\n"
+        )
         for i, item in enumerate(archivos, start=1):
             nombre_raw = item.get("name", "Sin nombre")
             peso = formatear_tamano(int(item.get("size", 0) or 0))
@@ -674,6 +682,7 @@ def ejecutar_guardado_items(
 
     autor_nombre = user.first_name or user.username or "Usuario"
     subidos = []
+    registros_bitacora = []
 
     try:
         for item in items:
@@ -705,15 +714,40 @@ def ejecutar_guardado_items(
                 subcarpeta=subcarpeta,
                 folder_id=folder_id,
             )
-            subidos.append(
+            nombre_final = archivo_drive.get("name", item["nombre"])
+            link_final = archivo_drive.get("webViewLink", "")
+            id_final = archivo_drive.get("id", "")
+
+            subidos.append({"name": nombre_final, "link": link_final})
+            registros_bitacora.append(
                 {
-                    "name": archivo_drive.get("name", item["nombre"]),
-                    "link": archivo_drive.get("webViewLink", ""),
+                    "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "usuario": autor_nombre,
+                    "user_id": user.id,
+                    "ruta": ruta_destino,
+                    "archivo": nombre_final,
+                    "etiquetas": " ".join(tags_item) if tags_item else "Sin etiquetas",
+                    "enlace": link_final,
+                    "file_id": id_final,
                 }
+            )
+
+        url_bitacora = ""
+        nota_bitacora = ""
+        try:
+            url_bitacora = registrar_en_bitacora(registros_bitacora)
+            nota_bitacora = "\n📑 Bitácora: <b>Actualizada en Google Sheets</b>"
+        except Exception as err_sheets:
+            nota_bitacora = (
+                f"\n⚠️ Bitácora Sheets omitida (<code>{esc(str(err_sheets)[:80])}</code>)"
             )
 
         tags_texto = formatear_tags(etiquetas_globales, prefijo_salto=False)
         markup_exito = InlineKeyboardMarkup()
+        if url_bitacora:
+            markup_exito.row(
+                InlineKeyboardButton("📑 Abrir Bitácora Sheets", url=url_bitacora)
+            )
         markup_exito.row(
             InlineKeyboardButton("📊 Estadísticas", callback_data="nav_stats"),
             InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
@@ -725,7 +759,8 @@ def ejecutar_guardado_items(
                 f"✅ <b>Guardado en Google Drive</b>\n\n"
                 f"📁 Carpeta: <code>Segundo Cerebro Bot / {esc(ruta_destino)}</code>\n"
                 f"📄 Archivo: <code>{esc(unico['name'])}</code>\n"
-                f"🏷️ Etiquetas: {tags_texto}\n"
+                f"🏷️ Etiquetas: {tags_texto}"
+                f"{nota_bitacora}\n"
                 f'🔗 <a href="{unico["link"]}">Abrir en Google Drive</a>'
             )
         else:
@@ -740,7 +775,8 @@ def ejecutar_guardado_items(
             texto_final = (
                 f"✅ <b>Álbum guardado en Google Drive ({len(subidos)} archivos)</b>\n\n"
                 f"📁 Carpeta: <code>Segundo Cerebro Bot / {esc(ruta_destino)}</code>\n"
-                f"🏷️ Etiquetas: {tags_texto}\n\n"
+                f"🏷️ Etiquetas: {tags_texto}"
+                f"{nota_bitacora}\n\n"
                 + "\n".join(lineas_archivos)
             )
 
@@ -888,6 +924,40 @@ def handle_limpiar(message):
 
     texto, markup = construir_vista_limpiar()
     bot.reply_to(message, texto, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.message_handler(commands=["bitacora"])
+def handle_bitacora(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    espera = bot.reply_to(message, "⏳ Conectando con Bitácora en Google Sheets...")
+    try:
+        info = obtener_o_crear_bitacora()
+        markup = InlineKeyboardMarkup()
+        markup.row(InlineKeyboardButton("📑 Abrir Bitácora en Sheets", url=info["url"]))
+        markup.row(InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"))
+        bot.edit_message_text(
+            "📑 <b>Bitácora Segundo Cerebro</b>\n\n"
+            "Aquí se registran automáticamente todos los archivos, enlaces, notas y álbumes guardados en Drive:",
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+    except Exception as e:
+        bot.edit_message_text(
+            f"❌ No se pudo abrir la bitácora de Sheets:\n<code>{esc(e)}</code>\n\n"
+            "<i>Verifica que Google Sheets API esté habilitada en Google Cloud Console.</i>",
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
+        )
 
 
 @bot.message_handler(commands=["stats"])
@@ -1734,6 +1804,31 @@ def handle_callback(call):
             parse_mode="HTML",
             reply_markup=ForceReply(selective=True),
         )
+        return
+
+    if call.data == "nav_bitacora":
+        responder_callback(call.id, "⏳ Obteniendo enlace...")
+        try:
+            info = obtener_o_crear_bitacora()
+            markup = InlineKeyboardMarkup()
+            markup.row(
+                InlineKeyboardButton("📑 Abrir Bitácora en Sheets", url=info["url"])
+            )
+            markup.row(InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"))
+            bot.edit_message_text(
+                "📑 <b>Bitácora Segundo Cerebro</b>\n\n"
+                "Toca el botón inferior para abrir el registro automático en Google Sheets:",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            bot.send_message(
+                call.message.chat.id,
+                f"❌ No se pudo abrir la bitácora:\n<code>{esc(e)}</code>",
+                parse_mode="HTML",
+            )
         return
 
     if call.data in ("nav_stats", "stats_actualizar"):
