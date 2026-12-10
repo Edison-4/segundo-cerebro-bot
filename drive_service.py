@@ -22,9 +22,10 @@ def obtener_servicio_drive():
 
 
 def buscar_carpeta_id(service, nombre_carpeta: str, parent_id: str = None):
+    nombre_seguro = nombre_carpeta.replace("\\", "\\\\").replace("'", "\\'")
     query = (
         f"mimeType='application/vnd.google-apps.folder' "
-        f"and name='{nombre_carpeta}' and trashed=false"
+        f"and name='{nombre_seguro}' and trashed=false"
     )
     if parent_id:
         query += f" and '{parent_id}' in parents"
@@ -54,6 +55,95 @@ def obtener_o_crear_carpeta(service, nombre_carpeta: str, parent_id: str = None)
     return carpeta["id"]
 
 
+def listar_subcarpetas(categoria: str) -> list:
+    service = obtener_servicio_drive()
+    carpeta_raiz_id = buscar_carpeta_id(service, CARPETA_RAIZ)
+    if not carpeta_raiz_id:
+        return []
+
+    cat_id = buscar_carpeta_id(service, categoria, parent_id=carpeta_raiz_id)
+    if not cat_id:
+        return []
+
+    res = (
+        service.files()
+        .list(
+            q=(
+                f"mimeType='application/vnd.google-apps.folder' "
+                f"and '{cat_id}' in parents and trashed=false"
+            ),
+            spaces="drive",
+            orderBy="name",
+            pageSize=20,
+            fields="files(id, name)",
+        )
+        .execute()
+    )
+    return res.get("files", [])
+
+
+def obtener_ruta_carpeta_por_id(folder_id: str) -> str:
+    service = obtener_servicio_drive()
+    meta = (
+        service.files()
+        .get(fileId=folder_id, fields="id, name, parents")
+        .execute()
+    )
+    nombre_actual = meta.get("name", "Carpeta")
+    padres = meta.get("parents", [])
+    if not padres:
+        return nombre_actual
+
+    padre_meta = (
+        service.files()
+        .get(fileId=padres[0], fields="id, name")
+        .execute()
+    )
+    nombre_padre = padre_meta.get("name", "")
+    if nombre_padre and nombre_padre != CARPETA_RAIZ:
+        return f"{nombre_padre} / {nombre_actual}"
+    return nombre_actual
+
+
+def obtener_mapa_todas_carpetas(service, carpeta_raiz_id: str) -> dict:
+    """Devuelve {id_carpeta: 'Estudio'} y {id_subcarpeta: 'Estudio / Redes'}."""
+    mapa_rutas = {carpeta_raiz_id: "Raíz"}
+    cats_res = (
+        service.files()
+        .list(
+            q=(
+                f"mimeType='application/vnd.google-apps.folder' "
+                f"and '{carpeta_raiz_id}' in parents and trashed=false"
+            ),
+            spaces="drive",
+            fields="files(id, name)",
+        )
+        .execute()
+    )
+    categorias = cats_res.get("files", [])
+    for cat in categorias:
+        cat_id = cat["id"]
+        cat_nombre = cat["name"]
+        mapa_rutas[cat_id] = cat_nombre
+
+        subs_res = (
+            service.files()
+            .list(
+                q=(
+                    f"mimeType='application/vnd.google-apps.folder' "
+                    f"and '{cat_id}' in parents and trashed=false"
+                ),
+                spaces="drive",
+                fields="files(id, name)",
+            )
+            .execute()
+        )
+        for sub in subs_res.get("files", []):
+            mapa_rutas[sub["id"]] = f"{cat_nombre} / {sub['name']}"
+
+    return mapa_rutas
+
+
 def subir_archivo_memoria(
     contenido_bytes: bytes,
     nombre_archivo: str,
@@ -62,12 +152,24 @@ def subir_archivo_memoria(
     etiquetas: list,
     user_id: int = None,
     user_name: str = "Usuario",
+    subcarpeta: str = None,
+    folder_id: str = None,
 ) -> dict:
     service = obtener_servicio_drive()
-    carpeta_raiz_id = obtener_o_crear_carpeta(service, CARPETA_RAIZ)
-    subcarpeta_id = obtener_o_crear_carpeta(
-        service, categoria, parent_id=carpeta_raiz_id
-    )
+
+    if folder_id:
+        destino_id = folder_id
+    else:
+        carpeta_raiz_id = obtener_o_crear_carpeta(service, CARPETA_RAIZ)
+        cat_id = obtener_o_crear_carpeta(
+            service, categoria, parent_id=carpeta_raiz_id
+        )
+        if subcarpeta:
+            destino_id = obtener_o_crear_carpeta(
+                service, subcarpeta, parent_id=cat_id
+            )
+        else:
+            destino_id = cat_id
 
     descripcion = (
         f"Etiquetas: {' '.join(etiquetas)}"
@@ -76,7 +178,7 @@ def subir_archivo_memoria(
     )
     metadata = {
         "name": nombre_archivo,
-        "parents": [subcarpeta_id],
+        "parents": [destino_id],
         "description": descripcion,
         "appProperties": {
             "uploaded_by_id": str(user_id or ""),
@@ -101,22 +203,7 @@ def buscar_en_drive(consulta: str, limite: int = 8) -> list:
     if not carpeta_raiz_id:
         return []
 
-    subcarpetas_res = (
-        service.files()
-        .list(
-            q=(
-                f"mimeType='application/vnd.google-apps.folder' "
-                f"and '{carpeta_raiz_id}' in parents and trashed=false"
-            ),
-            spaces="drive",
-            fields="files(id, name)",
-        )
-        .execute()
-    )
-    mapa_carpetas = {
-        c["id"]: c["name"] for c in subcarpetas_res.get("files", [])
-    }
-    mapa_carpetas[carpeta_raiz_id] = "Raíz"
+    mapa_rutas = obtener_mapa_todas_carpetas(service, carpeta_raiz_id)
 
     consulta_segura = consulta.replace("\\", "\\\\").replace("'", "\\'")
     query = (
@@ -129,7 +216,7 @@ def buscar_en_drive(consulta: str, limite: int = 8) -> list:
         .list(
             q=query,
             spaces="drive",
-            pageSize=30,
+            pageSize=40,
             fields="files(id, name, webViewLink, parents, createdTime)",
         )
         .execute()
@@ -138,11 +225,9 @@ def buscar_en_drive(consulta: str, limite: int = 8) -> list:
     encontrados = []
     for item in resultados.get("files", []):
         padres = item.get("parents", [])
-        categoria = next(
-            (mapa_carpetas[p] for p in padres if p in mapa_carpetas), None
-        )
-        if categoria:
-            item["categoria"] = categoria
+        ruta = next((mapa_rutas[p] for p in padres if p in mapa_rutas), None)
+        if ruta:
+            item["categoria"] = ruta
             encontrados.append(item)
             if len(encontrados) >= limite:
                 break
@@ -203,25 +288,8 @@ def obtener_estadisticas_drive() -> dict:
     if not carpeta_raiz_id:
         return stats
 
-    subcarpetas_res = (
-        service.files()
-        .list(
-            q=(
-                f"mimeType='application/vnd.google-apps.folder' "
-                f"and '{carpeta_raiz_id}' in parents and trashed=false"
-            ),
-            spaces="drive",
-            fields="files(id, name)",
-        )
-        .execute()
-    )
-    mapa_carpetas = {
-        c["id"]: c["name"] for c in subcarpetas_res.get("files", [])
-    }
-    for nombre_cat in mapa_carpetas.values():
-        stats["por_categoria"].setdefault(nombre_cat, {"cantidad": 0, "bytes": 0})
-
-    ids_carpetas = [carpeta_raiz_id] + list(mapa_carpetas.keys())
+    mapa_rutas = obtener_mapa_todas_carpetas(service, carpeta_raiz_id)
+    ids_carpetas = list(mapa_rutas.keys())
     condicion_padres = " or ".join(f"'{cid}' in parents" for cid in ids_carpetas)
     query = (
         f"({condicion_padres}) "
@@ -248,12 +316,15 @@ def obtener_estadisticas_drive() -> dict:
             stats["total_bytes"] += tamano
 
             padres = item.get("parents", [])
-            categoria = next(
-                (mapa_carpetas[p] for p in padres if p in mapa_carpetas), "General"
+            ruta_completa = next(
+                (mapa_rutas[p] for p in padres if p in mapa_rutas), "General"
             )
-            stats["por_categoria"].setdefault(categoria, {"cantidad": 0, "bytes": 0})
-            stats["por_categoria"][categoria]["cantidad"] += 1
-            stats["por_categoria"][categoria]["bytes"] += tamano
+            cat_principal = ruta_completa.split(" / ")[0]
+            stats["por_categoria"].setdefault(
+                cat_principal, {"cantidad": 0, "bytes": 0}
+            )
+            stats["por_categoria"][cat_principal]["cantidad"] += 1
+            stats["por_categoria"][cat_principal]["bytes"] += tamano
 
             props = item.get("appProperties") or {}
             autor = props.get("uploaded_by_name") or "Anteriores / Sin registro"
@@ -282,28 +353,18 @@ def vaciar_carpeta_drive(categoria: str = "TODAS") -> int:
     if not carpeta_raiz_id:
         return 0
 
-    ids_objetivo = []
+    mapa_rutas = obtener_mapa_todas_carpetas(service, carpeta_raiz_id)
     if categoria == "TODAS":
-        subcarpetas_res = (
-            service.files()
-            .list(
-                q=(
-                    f"mimeType='application/vnd.google-apps.folder' "
-                    f"and '{carpeta_raiz_id}' in parents and trashed=false"
-                ),
-                spaces="drive",
-                fields="files(id)",
-            )
-            .execute()
-        )
-        ids_objetivo = [carpeta_raiz_id] + [
-            c["id"] for c in subcarpetas_res.get("files", [])
-        ]
+        ids_objetivo = list(mapa_rutas.keys())
     else:
-        sub_id = buscar_carpeta_id(service, categoria, parent_id=carpeta_raiz_id)
-        if not sub_id:
-            return 0
-        ids_objetivo = [sub_id]
+        ids_objetivo = [
+            cid
+            for cid, ruta in mapa_rutas.items()
+            if ruta == categoria or ruta.startswith(f"{categoria} / ")
+        ]
+
+    if not ids_objetivo:
+        return 0
 
     condicion_padres = " or ".join(f"'{cid}' in parents" for cid in ids_objetivo)
     query = (
