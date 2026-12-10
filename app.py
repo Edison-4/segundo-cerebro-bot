@@ -30,6 +30,7 @@ from drive_service import (
     obtener_ruta_carpeta_por_id,
     obtener_id_categoria,
     obtener_o_crear_bitacora,
+    obtener_resumen_bitacora,
     registrar_en_bitacora,
 )
 
@@ -331,8 +332,9 @@ def texto_menu_inicio(user_id: int) -> str:
         "(puedes añadir <code>#etiquetas</code>) y elige su carpeta o subcarpeta.\n\n"
         "<b>Accesos rápidos y comandos:</b>\n"
         "• <code>/buscar palabra o #etiqueta</code> — Buscar y descargar desde Drive\n"
+        "• <code>/resumen</code> — Leer métricas de la bitácora aquí\n"
         "• <code>/bitacora</code> — Abrir registro en Google Sheets\n"
-        "• <code>/stats</code> — Ver resumen de archivos en Drive"
+        "• <code>/stats</code> — Ver espacio ocupado en Drive"
         f"{ayuda_admin}"
     )
 
@@ -344,7 +346,8 @@ def teclado_menu_inicio(user_id: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton("📊 Estadísticas", callback_data="nav_stats"),
     )
     markup.row(
-        InlineKeyboardButton("📑 Bitácora Sheets", callback_data="nav_bitacora")
+        InlineKeyboardButton("📈 Resumen", callback_data="nav_resumen"),
+        InlineKeyboardButton("📑 Bitácora Sheets", callback_data="nav_bitacora"),
     )
     if es_admin(user_id):
         markup.row(
@@ -469,6 +472,47 @@ def construir_vista_stats():
         InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
     )
     markup.row(InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"))
+    return "\n".join(lineas), markup
+
+
+def construir_vista_resumen():
+    resumen = obtener_resumen_bitacora()
+    iconos_cat = {"Estudio": "📂", "Finanzas": "🧾", "Ideas": "💡", "Recursos": "🔗"}
+
+    lineas = [
+        "📈 <b>Resumen de Bitácora (Google Sheets)</b>\n",
+        f"📦 <b>Total registrado:</b> {esc(resumen['total'])}",
+        f"👥 <b>Usuarios activos:</b> {esc(resumen['usuarios_activos'])}",
+        f"🕒 <b>Último registro:</b> <code>{esc(resumen['ultimo_registro'])}</code>\n",
+        "<b>Desglose por categoría:</b>",
+    ]
+
+    for cat in resumen["categorias"]:
+        nombre = cat["nombre"]
+        icono = iconos_cat.get(nombre, "📁")
+        lineas.append(
+            f"{icono} <b>{esc(nombre)}:</b> {esc(cat['cantidad'])} ({esc(cat['porcentaje'])})"
+        )
+
+    if resumen["top_carpetas"]:
+        lineas.append("\n<b>Top carpetas / subcarpetas:</b>")
+        for item in resumen["top_carpetas"][:5]:
+            lineas.append(f"• <code>{esc(item['ruta'])}</code>: {esc(item['cantidad'])}")
+
+    if resumen["por_usuario"]:
+        lineas.append("\n<b>Aportes por usuario:</b>")
+        for item in resumen["por_usuario"][:5]:
+            lineas.append(f"• {esc(item['usuario'])}: {esc(item['cantidad'])}")
+
+    markup = InlineKeyboardMarkup()
+    markup.row(
+        InlineKeyboardButton("🔄 Actualizar", callback_data="res_actualizar"),
+        InlineKeyboardButton("📑 Abrir Sheets", url=resumen["url"]),
+    )
+    markup.row(
+        InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"),
+    )
     return "\n".join(lineas), markup
 
 
@@ -746,7 +790,8 @@ def ejecutar_guardado_items(
         markup_exito = InlineKeyboardMarkup()
         if url_bitacora:
             markup_exito.row(
-                InlineKeyboardButton("📑 Abrir Bitácora Sheets", url=url_bitacora)
+                InlineKeyboardButton("📈 Ver Resumen", callback_data="nav_resumen"),
+                InlineKeyboardButton("📑 Abrir Sheets", url=url_bitacora),
             )
         markup_exito.row(
             InlineKeyboardButton("📊 Estadísticas", callback_data="nav_stats"),
@@ -926,6 +971,35 @@ def handle_limpiar(message):
     bot.reply_to(message, texto, parse_mode="HTML", reply_markup=markup)
 
 
+@bot.message_handler(commands=["resumen"])
+def handle_resumen(message):
+    if not esta_autorizado(message.from_user.id):
+        bot.reply_to(
+            message,
+            "🔒 No tienes acceso activo. Ingresa <code>/acceso TU_CLAVE</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    espera = bot.reply_to(message, "⏳ Leyendo resumen de Google Sheets...")
+    try:
+        texto, markup = construir_vista_resumen()
+        bot.edit_message_text(
+            texto,
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+    except Exception as e:
+        bot.edit_message_text(
+            f"❌ Error al leer el resumen:\n<code>{esc(e)}</code>",
+            chat_id=message.chat.id,
+            message_id=espera.message_id,
+            parse_mode="HTML",
+        )
+
+
 @bot.message_handler(commands=["bitacora"])
 def handle_bitacora(message):
     if not esta_autorizado(message.from_user.id):
@@ -941,7 +1015,10 @@ def handle_bitacora(message):
         info = obtener_o_crear_bitacora()
         markup = InlineKeyboardMarkup()
         markup.row(InlineKeyboardButton("📑 Abrir Bitácora en Sheets", url=info["url"]))
-        markup.row(InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"))
+        markup.row(
+            InlineKeyboardButton("📈 Ver Resumen aquí", callback_data="nav_resumen"),
+            InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        )
         bot.edit_message_text(
             "📑 <b>Bitácora Segundo Cerebro</b>\n\n"
             "Aquí se registran automáticamente todos los archivos, enlaces, notas y álbumes guardados en Drive:",
@@ -1806,6 +1883,25 @@ def handle_callback(call):
         )
         return
 
+    if call.data in ("nav_resumen", "res_actualizar"):
+        responder_callback(call.id, "🔄 Leyendo resumen...")
+        try:
+            texto, markup = construir_vista_resumen()
+            bot.edit_message_text(
+                texto,
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            bot.send_message(
+                call.message.chat.id,
+                f"❌ No se pudo leer el resumen:\n<code>{esc(e)}</code>",
+                parse_mode="HTML",
+            )
+        return
+
     if call.data == "nav_bitacora":
         responder_callback(call.id, "⏳ Obteniendo enlace...")
         try:
@@ -1814,7 +1910,10 @@ def handle_callback(call):
             markup.row(
                 InlineKeyboardButton("📑 Abrir Bitácora en Sheets", url=info["url"])
             )
-            markup.row(InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"))
+            markup.row(
+                InlineKeyboardButton("📈 Ver Resumen aquí", callback_data="nav_resumen"),
+                InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+            )
             bot.edit_message_text(
                 "📑 <b>Bitácora Segundo Cerebro</b>\n\n"
                 "Toca el botón inferior para abrir el registro automático en Google Sheets:",
