@@ -8,6 +8,7 @@ import re
 import subprocess
 from datetime import datetime
 import telebot
+from telebot import apihelper
 from telebot.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
@@ -20,6 +21,8 @@ from drive_service import (
     buscar_en_drive,
     descargar_archivo_memoria,
     obtener_estadisticas_drive,
+    enviar_a_papelera_drive,
+    vaciar_carpeta_drive,
 )
 
 TOKEN = os.environ.get("BOT_TOKEN")
@@ -32,12 +35,15 @@ MAX_FILE_BYTES = 20 * 1024 * 1024  # Límite de 20 MB de la API de bots de Teleg
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AUTH_FILE = os.path.join(BASE_DIR, "authorized_users.json")
 WSGI_PATH = "/var/www/gregory4_pythonanywhere_com_wsgi.py"
+ERROR_LOG_PATH = "/var/log/gregory4.pythonanywhere.com.error.log"
 
 PROMPT_BUSQUEDA = (
     "🔎 Escribe la palabra clave o #etiqueta que deseas buscar en Google Drive "
     "(o escribe <b>cancelar</b>):"
 )
 
+# Evita conexiones HTTP obsoletas en el proxy de PythonAnywhere
+apihelper.SESSION_TIME_TO_LIVE = 300
 # threaded=False es obligatorio en PythonAnywhere para evitar conflictos en WSGI
 bot = telebot.TeleBot(TOKEN, threaded=False)
 app = Flask(__name__)
@@ -110,6 +116,7 @@ def formatear_tags(etiquetas: list, prefijo_salto: bool = True) -> str:
 def texto_menu_inicio(user_id: int) -> str:
     ayuda_admin = (
         "\n• <code>/usuarios</code> — Ver o revocar accesos"
+        "\n• <code>/limpiar</code> — Vaciar carpetas de Drive o registros"
         if es_admin(user_id)
         else ""
     )
@@ -133,10 +140,9 @@ def teclado_menu_inicio(user_id: int) -> InlineKeyboardMarkup:
     if es_admin(user_id):
         markup.row(
             InlineKeyboardButton("👥 Usuarios", callback_data="nav_usuarios"),
-            InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"),
+            InlineKeyboardButton("🧹 Limpiar", callback_data="nav_limpiar"),
         )
-    else:
-        markup.row(InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"))
+    markup.row(InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"))
     return markup
 
 
@@ -225,6 +231,35 @@ def construir_vista_stats():
     return "\n".join(lineas), markup
 
 
+def construir_vista_limpiar():
+    texto = (
+        "🧹 <b>Panel de Limpieza y Mantenimiento</b>\n\n"
+        "Selecciona qué deseas limpiar:\n"
+        "• Los archivos de Drive se envían a la <b>Papelera</b> (recuperables por 30 días).\n"
+        "• El registro de errores se vacía en el servidor."
+    )
+    markup = InlineKeyboardMarkup()
+    markup.row(
+        InlineKeyboardButton("📂 Vaciar Estudio", callback_data="clean_ask|Estudio"),
+        InlineKeyboardButton("🧾 Vaciar Finanzas", callback_data="clean_ask|Finanzas"),
+    )
+    markup.row(
+        InlineKeyboardButton("💡 Vaciar Ideas", callback_data="clean_ask|Ideas"),
+        InlineKeyboardButton("🔗 Vaciar Recursos", callback_data="clean_ask|Recursos"),
+    )
+    markup.row(
+        InlineKeyboardButton("💥 Vaciar TODAS las carpetas", callback_data="clean_ask|TODAS")
+    )
+    markup.row(
+        InlineKeyboardButton("🧹 Limpiar error.log", callback_data="clean_log_ask")
+    )
+    markup.row(
+        InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        InlineKeyboardButton("✖️ Cerrar", callback_data="nav_cerrar"),
+    )
+    return texto, markup
+
+
 def ejecutar_busqueda(message, termino: str):
     espera = bot.reply_to(
         message,
@@ -251,11 +286,17 @@ def ejecutar_busqueda(message, termino: str):
             )
             return
 
+        usuario_es_admin = es_admin(message.from_user.id)
+        nota_admin = (
+            " o 🗑️ para enviarlo a la papelera"
+            if usuario_es_admin
+            else ""
+        )
         lineas = [
             f"🔎 <b>Resultados para</b> <code>{esc(termino)}</code>:\n"
-            "<i>Toca el nombre para abrir en Drive o el botón inferior para recibirlo aquí:</i>\n"
+            f"<i>Toca el nombre para abrir en Drive, 📥 para descargarlo aquí{nota_admin}:</i>\n"
         ]
-        markup = InlineKeyboardMarkup(row_width=1)
+        markup = InlineKeyboardMarkup()
 
         for i, item in enumerate(resultados, start=1):
             nombre_raw = item.get("name", "Sin nombre")
@@ -267,15 +308,28 @@ def ejecutar_busqueda(message, termino: str):
                 f'{i}. 📁 <b>[{categoria}]</b> <a href="{enlace}">{esc(nombre_raw)}</a>'
             )
 
+            limite_texto = 20 if usuario_es_admin else 28
             nombre_boton = (
-                nombre_raw if len(nombre_raw) <= 28 else nombre_raw[:25] + "..."
+                nombre_raw
+                if len(nombre_raw) <= limite_texto
+                else nombre_raw[: limite_texto - 3] + "..."
             )
             if file_id:
-                markup.add(
-                    InlineKeyboardButton(
-                        f"📥 {i}. {nombre_boton}", callback_data=f"dl|{file_id}"
+                if usuario_es_admin:
+                    markup.row(
+                        InlineKeyboardButton(
+                            f"📥 {i}. {nombre_boton}", callback_data=f"dl|{file_id}"
+                        ),
+                        InlineKeyboardButton(
+                            f"🗑️ {i}", callback_data=f"del_ask|{file_id}"
+                        ),
                     )
-                )
+                else:
+                    markup.row(
+                        InlineKeyboardButton(
+                            f"📥 {i}. {nombre_boton}", callback_data=f"dl|{file_id}"
+                        )
+                    )
 
         markup.row(
             InlineKeyboardButton("🔎 Nueva búsqueda", callback_data="nav_buscar"),
@@ -361,6 +415,16 @@ def handle_usuarios(message):
         return
 
     texto, markup = construir_vista_usuarios()
+    bot.reply_to(message, texto, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.message_handler(commands=["limpiar"])
+def handle_limpiar(message):
+    if not es_admin(message.from_user.id):
+        bot.reply_to(message, "⛔ Este comando es exclusivo del administrador.")
+        return
+
+    texto, markup = construir_vista_limpiar()
     bot.reply_to(message, texto, parse_mode="HTML", reply_markup=markup)
 
 
@@ -572,6 +636,7 @@ def handle_text(message):
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback(call):
+    # --- Acciones exclusivas del Administrador ---
     if call.data.startswith("revocar|"):
         if not es_admin(call.from_user.id):
             bot.answer_callback_query(
@@ -635,6 +700,229 @@ def handle_callback(call):
         )
         return
 
+    if call.data == "nav_limpiar":
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        bot.answer_callback_query(call.id)
+        texto, markup = construir_vista_limpiar()
+        bot.edit_message_text(
+            texto,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("clean_ask|"):
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        objetivo = call.data.split("|", 1)[1]
+        etiqueta = (
+            "TODAS las carpetas de Segundo Cerebro Bot"
+            if objetivo == "TODAS"
+            else f"la carpeta {objetivo}"
+        )
+        bot.answer_callback_query(call.id)
+
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton(
+                "⚠️ Sí, enviar a la papelera", callback_data=f"clean_ok|{objetivo}"
+            )
+        )
+        markup.row(InlineKeyboardButton("🔙 Volver", callback_data="nav_limpiar"))
+
+        bot.edit_message_text(
+            f"⚠️ <b>Confirmación requerida</b>\n\n"
+            f"¿Seguro que deseas vaciar <b>{esc(etiqueta)}</b>?\n"
+            "<i>Los archivos pasarán a la Papelera de Google Drive y podrás restaurarlos durante 30 días.</i>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("clean_ok|"):
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        objetivo = call.data.split("|", 1)[1]
+        bot.answer_callback_query(call.id, "⏳ Procesando limpieza...")
+        bot.edit_message_text(
+            "⏳ Enviando archivos a la papelera de Google Drive...",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton("🧹 Volver a Limpiar", callback_data="nav_limpiar"),
+            InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        )
+
+        try:
+            cantidad = vaciar_carpeta_drive(objetivo)
+            destino = (
+                "todas las carpetas"
+                if objetivo == "TODAS"
+                else f"la carpeta <b>{esc(objetivo)}</b>"
+            )
+            bot.edit_message_text(
+                f"✅ <b>Limpieza completada</b>\n\n"
+                f"Se enviaron <b>{cantidad}</b> archivo(s) de {destino} a la Papelera de Google Drive.",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ Error durante la limpieza:\n<code>{esc(e)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        return
+
+    if call.data == "clean_log_ask":
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        bot.answer_callback_query(call.id)
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton(
+                "⚠️ Sí, vaciar error.log", callback_data="clean_log_ok"
+            )
+        )
+        markup.row(InlineKeyboardButton("🔙 Volver", callback_data="nav_limpiar"))
+
+        bot.edit_message_text(
+            "⚠️ <b>Vaciar registro de errores</b>\n\n"
+            "Se borrará el historial acumulado en <code>error.log</code> de PythonAnywhere.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data == "clean_log_ok":
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador.", show_alert=True
+            )
+            return
+
+        bot.answer_callback_query(call.id)
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton("🧹 Volver a Limpiar", callback_data="nav_limpiar"),
+            InlineKeyboardButton("🔙 Inicio", callback_data="nav_inicio"),
+        )
+
+        try:
+            if os.path.exists(ERROR_LOG_PATH):
+                peso_previo = os.path.getsize(ERROR_LOG_PATH)
+                with open(ERROR_LOG_PATH, "w", encoding="utf-8"):
+                    pass
+                msg_log = f"✅ <b>Registro limpiado</b> ({formatear_tamano(peso_previo)} liberados)."
+            else:
+                msg_log = "ℹ️ No se encontró el archivo <code>error.log</code> en esa ruta."
+        except Exception as e:
+            msg_log = (
+                f"⚠️ No se pudo vaciar automáticamente (<code>{esc(e)}</code>).\n"
+                f"Ejecuta en Bash:\n<code>: &gt; {esc(ERROR_LOG_PATH)}</code>"
+            )
+
+        bot.edit_message_text(
+            msg_log,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("del_ask|"):
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador puede eliminar.", show_alert=True
+            )
+            return
+
+        file_id = call.data.split("|", 1)[1]
+        bot.answer_callback_query(call.id)
+
+        markup = InlineKeyboardMarkup()
+        markup.row(
+            InlineKeyboardButton(
+                "⚠️ Sí, enviar a papelera", callback_data=f"del_ok|{file_id}"
+            ),
+            InlineKeyboardButton("❌ Cancelar", callback_data="del_cancel"),
+        )
+        bot.send_message(
+            call.message.chat.id,
+            "🗑️ <b>¿Enviar este archivo a la Papelera de Google Drive?</b>\n"
+            "<i>Podrás recuperarlo desde Drive durante 30 días.</i>",
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if call.data.startswith("del_ok|"):
+        if not es_admin(call.from_user.id):
+            bot.answer_callback_query(
+                call.id, "⛔ Solo el administrador puede eliminar.", show_alert=True
+            )
+            return
+
+        file_id = call.data.split("|", 1)[1]
+        bot.answer_callback_query(call.id, "⏳ Enviando a papelera...")
+        try:
+            nombre_eliminado = enviar_a_papelera_drive(file_id)
+            bot.edit_message_text(
+                f"🗑️ <b>Enviado a la papelera:</b> <code>{esc(nombre_eliminado)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ No se pudo eliminar:\n<code>{esc(e)}</code>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="HTML",
+            )
+        return
+
+    if call.data == "del_cancel":
+        bot.answer_callback_query(call.id, "Eliminación cancelada.")
+        bot.edit_message_text(
+            "✅ Eliminación cancelada.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+        return
+
+    # --- Acciones para usuarios autorizados ---
     if not esta_autorizado(call.from_user.id):
         bot.answer_callback_query(
             call.id, "⛔ Acceso no autorizado.", show_alert=True
